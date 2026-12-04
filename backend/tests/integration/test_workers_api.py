@@ -191,7 +191,7 @@ async def test_create_worker_profile_initializes_defaults(
         "password_hash",
         "username_key",
         "sessions",
-        "phone_verifications",
+        "verification_challenges",
         "token",
         "token_hash",
         "csrf_token",
