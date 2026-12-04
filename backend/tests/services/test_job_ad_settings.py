@@ -15,6 +15,11 @@ from app.services.job_ad_settings import (
     JobAdSettingsValidationError,
     update_job_ad_settings,
 )
+from app.services.payment_dispatch import (
+    build_stk_push_request,
+    claim_next_payment,
+    record_submission_success,
+)
 from app.services.payment_providers import FakePaymentProvider, StkStatus
 from app.services.payment_reconciliation import reconcile_payment
 from app.services.payments import INITIAL_PURPOSE, initiate_payment
@@ -230,6 +235,15 @@ def test_price_change_does_not_affect_a_pending_payment(db_session: Session) -> 
         idempotency_key=f"key-{uuid4().hex}",
         provider=provider,
     )
+
+    claim = claim_next_payment(db_session, provider)
+    assert claim is not None
+    assert claim.payment_id == payment.id
+
+    result = provider.initiate_stk_push(build_stk_push_request(claim))
+    assert record_submission_success(db_session, claim, result) is True
+    db_session.flush()
+
     original_amount = payment.amount
     original_credits = payment.credits_to_grant
 
