@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.identity import PhoneVerification, User, UserRole, UserSession
+from app.models.identity import User, UserRole, UserSession, VerificationChallenge
 
 
 @pytest.fixture(scope="session")
@@ -63,6 +63,22 @@ def create_test_user(db_session: Session, **overrides) -> User:
     db_session.flush()
 
     return user
+
+
+def create_test_user_without_flush(**overrides) -> User:
+    """Build a user for uniqueness-constraint tests."""
+    marker = uuid4().hex[:12]
+
+    values = {
+        "full_name": "Identity Test User",
+        "username": f"user_{marker}",
+        "username_key": f"user_{marker}",
+        "phone_number": f"+2547{uuid4().int % 100_000_000:08d}",
+        "password_hash": "test-argon2id-hash",
+    }
+    values.update(overrides)
+
+    return User(**values)
 
 
 def test_user_defaults_to_pending_verification(db_session: Session) -> None:
@@ -221,16 +237,17 @@ def test_session_rejects_duplicate_token_hash(db_session: Session) -> None:
         db_session.flush()
 
 
-@pytest.mark.parametrize("purpose", ["registration", "phone_change"])
-def test_phone_verification_accepts_valid_purposes(
+@pytest.mark.parametrize("purpose", ["registration", "phone_change", "email_change"])
+def test_verification_challenge_accepts_valid_purposes(
     db_session: Session,
     purpose: str,
 ) -> None:
     user = create_test_user(db_session)
 
-    verification = PhoneVerification(
+    verification = VerificationChallenge(
         user_id=user.id,
-        phone_number=user.phone_number,
+        channel="whatsapp",
+        destination=user.phone_number,
         code_hash=uuid4().hex + uuid4().hex,
         purpose=purpose,
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
@@ -242,14 +259,15 @@ def test_phone_verification_accepts_valid_purposes(
     assert verification.purpose == purpose
 
 
-def test_phone_verification_rejects_invalid_purpose(
+def test_verification_challenge_rejects_invalid_purpose(
     db_session: Session,
 ) -> None:
     user = create_test_user(db_session)
 
-    verification = PhoneVerification(
+    verification = VerificationChallenge(
         user_id=user.id,
-        phone_number=user.phone_number,
+        channel="whatsapp",
+        destination=user.phone_number,
         code_hash=uuid4().hex + uuid4().hex,
         purpose="password_reset",
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
@@ -261,18 +279,113 @@ def test_phone_verification_rejects_invalid_purpose(
         db_session.flush()
 
 
-def test_phone_verification_rejects_negative_attempts(
+def test_verification_challenge_rejects_negative_attempts(
     db_session: Session,
 ) -> None:
     user = create_test_user(db_session)
 
-    verification = PhoneVerification(
+    verification = VerificationChallenge(
         user_id=user.id,
-        phone_number=user.phone_number,
+        channel="whatsapp",
+        destination=user.phone_number,
         code_hash=uuid4().hex + uuid4().hex,
         purpose="registration",
         expires_at=datetime.now(UTC) + timedelta(minutes=10),
         attempts=-1,
+    )
+
+    db_session.add(verification)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+
+def test_user_email_and_verification_fields_default_to_none(
+    db_session: Session,
+) -> None:
+    user = create_test_user(db_session)
+
+    assert user.email is None
+    assert user.email_verified_at is None
+    assert user.registration_verification_channel is None
+
+
+def test_user_rejects_duplicate_email_case_insensitively(
+    db_session: Session,
+) -> None:
+    email = f"Identity-{uuid4().hex[:12]}@Example.com"
+
+    create_test_user(db_session, email=email)
+
+    duplicate = create_test_user_without_flush(
+        email=email.lower(),
+    )
+
+    db_session.add(duplicate)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+
+@pytest.mark.parametrize("channel", ["whatsapp", "email"])
+def test_user_accepts_valid_registration_verification_channels(
+    db_session: Session,
+    channel: str,
+) -> None:
+    user = create_test_user(
+        db_session,
+        registration_verification_channel=channel,
+    )
+
+    assert user.registration_verification_channel == channel
+
+
+def test_user_rejects_invalid_registration_verification_channel(
+    db_session: Session,
+) -> None:
+    user = create_test_user(db_session)
+    user.registration_verification_channel = "sms"
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+
+
+@pytest.mark.parametrize("channel", ["whatsapp", "email", "legacy"])
+def test_verification_challenge_accepts_valid_channels(
+    db_session: Session,
+    channel: str,
+) -> None:
+    user = create_test_user(db_session)
+    destination = "identity-test@example.com" if channel == "email" else user.phone_number
+
+    verification = VerificationChallenge(
+        user_id=user.id,
+        channel=channel,
+        destination=destination,
+        code_hash=uuid4().hex + uuid4().hex,
+        purpose="registration",
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
+    )
+
+    db_session.add(verification)
+    db_session.flush()
+
+    assert verification.channel == channel
+    assert verification.destination == destination
+
+
+def test_verification_challenge_rejects_invalid_channel(
+    db_session: Session,
+) -> None:
+    user = create_test_user(db_session)
+
+    verification = VerificationChallenge(
+        user_id=user.id,
+        channel="sms",
+        destination=user.phone_number,
+        code_hash=uuid4().hex + uuid4().hex,
+        purpose="registration",
+        expires_at=datetime.now(UTC) + timedelta(minutes=10),
     )
 
     db_session.add(verification)

@@ -419,3 +419,23 @@ async def test_logout_without_session_is_idempotent(
 
     assert response.status_code == 200
     assert response.json() == {"logged_out": False}
+
+
+async def test_login_authenticates_user_by_phone_number(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+
+    response = await client.post(
+        "/api/v1/auth/login",
+        json={
+            "phone_number": user.phone_number,
+            "password": "Correct-Horse-Battery-2026!",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == str(user.id)
+    assert settings.session_cookie_name in response.cookies

@@ -476,6 +476,7 @@ class Payment(Base):
         Index(
             "uq_payments_provider_reference",
             "provider",
+            "provider_environment",
             "provider_reference",
             unique=True,
             postgresql_where=text("provider_reference IS NOT NULL"),
@@ -563,6 +564,76 @@ class Payment(Base):
         DateTime(timezone=True),
         nullable=True,
     )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class PaymentInitiationOutbox(Base):
+    """Durable work record for submitting a payment to its provider."""
+
+    __tablename__ = "payment_initiation_outbox"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'processing', 'submitted', 'failed', 'uncertain')",
+            name="ck_payment_initiation_outbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_payment_initiation_outbox_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'processing') = (claimed_at IS NOT NULL)",
+            name="ck_payment_initiation_outbox_claim",
+        ),
+        Index(
+            "ix_payment_initiation_outbox_dispatch",
+            "status",
+            "available_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    payment_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("payments.id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="queued",
+        server_default=text("'queued'"),
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -852,6 +923,96 @@ class PaymentEvent(Base):
         nullable=False,
         server_default=func.now(),
     )
+
+
+class PaymentCallbackInbox(Base):
+    """Durably retain sanitized provider callbacks until they are processed."""
+
+    __tablename__ = "payment_callback_inbox"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('received', 'processing', 'processed', 'unmatched', 'failed')",
+            name="ck_payment_callback_inbox_status",
+        ),
+        CheckConstraint(
+            "provider_environment IN ('sandbox', 'production')",
+            name="ck_payment_callback_inbox_environment",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_payment_callback_inbox_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'processing') = (claimed_at IS NOT NULL)",
+            name="ck_payment_callback_inbox_claim",
+        ),
+        CheckConstraint(
+            "(status = 'processed') = (processed_at IS NOT NULL)",
+            name="ck_payment_callback_inbox_processed_at",
+        ),
+        Index(
+            "ix_payment_callback_inbox_dispatch",
+            "status",
+            "available_at",
+        ),
+        Index(
+            "ix_payment_callback_inbox_provider_reference",
+            "provider",
+            "provider_environment",
+            "provider_reference",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    payment_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("payments.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    provider_environment: Mapped[str] = mapped_column(String(20), nullable=False)
+    provider_reference: Mapped[str] = mapped_column(String(160), nullable=False)
+    callback_data: Mapped[dict] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="received",
+        server_default=text("'received'"),
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
 
 
 class JobAdSettingChange(Base):

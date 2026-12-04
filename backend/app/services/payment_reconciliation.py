@@ -1,17 +1,26 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.models.employer import EmployerProfile
-from app.models.job_advertisement import EmployerPostingCreditEntry, Payment
+from app.models.job_advertisement import (
+    EmployerPostingCreditEntry,
+    Payment,
+    PaymentInitiationOutbox,
+)
 from app.services.payment_callbacks import (
     CANCELLED_BY_USER,
     grant_verified_payment,
     record_event,
 )
-from app.services.payment_providers import PaymentProvider, PaymentProviderError
+from app.services.payment_providers import (
+    InvalidPaymentProviderResponse,
+    PaymentProvider,
+    PaymentProviderError,
+    validate_stk_status,
+)
 
 DEFAULT_MIN_AGE = timedelta(minutes=5)
 DEFAULT_DELAYED_AFTER = timedelta(hours=24)
@@ -72,7 +81,17 @@ def reconcile_payment(db: Session, provider: PaymentProvider, payment_id: UUID) 
         return outcome
 
     try:
-        status = provider.query_stk_status(checkout)
+        status = validate_stk_status(provider.query_stk_status(checkout))
+    except InvalidPaymentProviderResponse:
+        record_event(
+            db,
+            provider,
+            "status_query",
+            "invalid_provider_response",
+            {"source": "reconciliation", "note": "malformed provider status"},
+            payment_id,
+        )
+        return "needs_review"
     except PaymentProviderError:
         return finish("verification_unavailable", {"source": "reconciliation"})
 
@@ -131,8 +150,18 @@ def find_anomalies(
         ),
         "pending_without_reference": list(
             db.scalars(
-                select(Payment.id).where(
-                    Payment.status == "pending", Payment.provider_reference.is_(None)
+                select(Payment.id)
+                .outerjoin(
+                    PaymentInitiationOutbox,
+                    PaymentInitiationOutbox.payment_id == Payment.id,
+                )
+                .where(
+                    Payment.status == "pending",
+                    Payment.provider_reference.is_(None),
+                    or_(
+                        PaymentInitiationOutbox.id.is_(None),
+                        ~PaymentInitiationOutbox.status.in_(("queued", "processing")),
+                    ),
                 )
             )
         ),

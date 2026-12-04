@@ -228,3 +228,135 @@ def test_login_response_contains_only_safe_fields() -> None:
         "username",
         "csrf_token",
     }
+
+
+def test_login_accepts_phone_number() -> None:
+    login = LoginCreate(
+        phone_number="0712345678",
+        password="a-secure-password-123",
+    )
+
+    assert login.username is None
+    assert login.phone_number == "+254712345678"
+    assert login.login_identifier == "+254712345678"
+
+
+def test_login_accepts_phone_number_with_country_code() -> None:
+    login = LoginCreate(
+        phone_number="254712345678",
+        password="a-secure-password-123",
+    )
+
+    assert login.phone_number == "+254712345678"
+
+
+def test_login_identifier_returns_username() -> None:
+    login = LoginCreate(**valid_login())
+
+    assert login.login_identifier == "Isaack_Gitau"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"password": "a-secure-password-123"},
+        {
+            "username": "Isaack_Gitau",
+            "phone_number": "0712345678",
+            "password": "a-secure-password-123",
+        },
+    ],
+)
+def test_login_requires_exactly_one_identifier(values: dict[str, str]) -> None:
+    with pytest.raises(ValidationError):
+        LoginCreate(**values)
+
+
+@pytest.mark.parametrize(
+    "phone_number",
+    [
+        "",
+        "071234567",
+        "0612345678",
+        "+254612345678",
+        "+25471234567",
+    ],
+)
+def test_login_rejects_invalid_phone_numbers(phone_number: str) -> None:
+    with pytest.raises(ValidationError):
+        LoginCreate(
+            phone_number=phone_number,
+            password="a-secure-password-123",
+        )
+
+
+def test_registration_defaults_to_whatsapp_without_email() -> None:
+    registration = RegistrationCreate(**valid_registration())
+
+    assert registration.email is None
+    assert registration.verification_channel == "whatsapp"
+
+
+def test_registration_rejects_email_without_explicit_channel() -> None:
+    with pytest.raises(ValidationError):
+        RegistrationCreate(
+            **valid_registration(email="Isaack@example.com"),
+        )
+
+
+@pytest.mark.parametrize("channel", ["whatsapp", "email"])
+def test_registration_accepts_email_with_selected_channel(channel: str) -> None:
+    registration = RegistrationCreate(
+        **valid_registration(
+            email="Isaack@example.com",
+            verification_channel=channel,
+        )
+    )
+
+    assert registration.email == "isaack@example.com"
+    assert registration.verification_channel == channel
+
+
+def test_registration_normalizes_email_whitespace_and_case() -> None:
+    registration = RegistrationCreate(
+        **valid_registration(
+            email="  Isaack.GITAU@Example.COM  ",
+            verification_channel="email",
+        )
+    )
+
+    assert registration.email == "isaack.gitau@example.com"
+
+
+def test_registration_rejects_email_channel_without_email() -> None:
+    with pytest.raises(ValidationError):
+        RegistrationCreate(
+            **valid_registration(verification_channel="email"),
+        )
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "",
+        "not-an-email",
+        "missing-domain@",
+        "@example.com",
+        "user example@example.com",
+    ],
+)
+def test_registration_rejects_invalid_email_addresses(email: str) -> None:
+    with pytest.raises(ValidationError):
+        RegistrationCreate(
+            **valid_registration(
+                email=email,
+                verification_channel="email",
+            )
+        )
+
+
+def test_registration_rejects_unsupported_verification_channel() -> None:
+    with pytest.raises(ValidationError):
+        RegistrationCreate(
+            **valid_registration(verification_channel="sms"),
+        )

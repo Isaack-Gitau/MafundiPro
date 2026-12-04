@@ -1,6 +1,5 @@
 from collections.abc import Generator
 from datetime import UTC, datetime
-from decimal import Decimal
 from uuid import UUID, uuid4
 
 import pytest
@@ -8,7 +7,7 @@ import pytest_asyncio
 from fastapi import status
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.dependencies.database import get_auth_db, get_db
@@ -18,8 +17,14 @@ from app.core.csrf import generate_csrf_token
 from app.main import app
 from app.models.identity import User
 from app.models.job_advertisement import Payment
+from app.models.payment_callback_ingress import PaymentCallbackIngress
 from app.services.employers import create_employer_profile
-from app.services.payment_providers import FakePaymentProvider, StkStatus
+from app.services.payment_dispatch import (
+    build_stk_push_request,
+    claim_next_payment,
+    record_submission_success,
+)
+from app.services.payment_providers import FakePaymentProvider
 from app.services.sessions import create_session
 
 SECRET = "test-callback-secret-value"
@@ -105,7 +110,11 @@ def create_test_employer(db: Session) -> User:
     return user
 
 
-def authenticate_client(client: AsyncClient, db: Session, user: User) -> dict[str, str]:
+def authenticate_client(
+    client: AsyncClient,
+    db: Session,
+    user: User,
+) -> dict[str, str]:
     session_token, _ = create_session(db, user.id)
     db.commit()
     csrf_token = generate_csrf_token(session_token)
@@ -114,7 +123,12 @@ def authenticate_client(client: AsyncClient, db: Session, user: User) -> dict[st
     return {"X-CSRF-Token": csrf_token}
 
 
-def callback_body(checkout: str, *, code: int = 0, amount: float = 50.0) -> dict:
+def callback_body(
+    checkout: str,
+    *,
+    code: int = 0,
+    amount: float = 50.0,
+) -> dict:
     body = {
         "MerchantRequestID": "merchant-1",
         "CheckoutRequestID": checkout,
@@ -132,10 +146,15 @@ def callback_body(checkout: str, *, code: int = 0, amount: float = 50.0) -> dict
     return {"Body": {"stkCallback": body}}
 
 
-async def start_payment(client, db, provider) -> tuple[User, str, str]:
+async def start_payment(
+    client: AsyncClient,
+    db: Session,
+    provider: FakePaymentProvider,
+) -> tuple[User, str, str]:
     app.dependency_overrides[get_payment_provider] = lambda: provider
     user = create_test_employer(db)
     headers = authenticate_client(client, db, user)
+
     response = await client.post(
         PAYMENTS_URL,
         json={
@@ -146,12 +165,27 @@ async def start_payment(client, db, provider) -> tuple[User, str, str]:
         headers=headers,
     )
     assert response.status_code == status.HTTP_201_CREATED, response.text
+
     payment_id = response.json()["id"]
     payment = db.scalar(select(Payment).where(Payment.id == UUID(payment_id)))
+    assert payment is not None
+
+    claim = claim_next_payment(db, provider)
+    assert claim is not None
+    db.flush()
+
+    result = provider.initiate_stk_push(build_stk_push_request(claim))
+    assert record_submission_success(db, claim, result)
+    db.flush()
+
     return user, payment_id, payment.provider_reference
 
 
-async def credits(client, db, user) -> int:
+async def credits(
+    client: AsyncClient,
+    db: Session,
+    user: User,
+) -> int:
     authenticate_client(client, db, user)
     response = await client.get(BALANCE_URL)
     assert response.status_code == status.HTTP_200_OK, response.text
@@ -159,72 +193,202 @@ async def credits(client, db, user) -> int:
 
 
 @pytest.mark.asyncio
-async def test_verified_callback_grants_credits_without_a_session(
-    client: AsyncClient, db_session: Session
+async def test_valid_callback_is_durably_accepted_without_granting_credits(
+    client: AsyncClient,
+    db_session: Session,
 ) -> None:
     provider = FakePaymentProvider()
     user, _, checkout = await start_payment(client, db_session, provider)
-    provider.statuses[checkout] = StkStatus(0, Decimal("50"), "RCPT999XYZ")
     client.cookies.clear()
 
-    first = await client.post(f"{CALLBACK_URL}/{SECRET}", json=callback_body(checkout))
-    replay = await client.post(f"{CALLBACK_URL}/{SECRET}", json=callback_body(checkout))
-
-    assert first.status_code == status.HTTP_200_OK, first.text
-    assert first.json() == {"ResultCode": 0, "ResultDesc": "Accepted"}
-    assert replay.status_code == status.HTTP_200_OK
-    assert await credits(client, db_session, user) == 5
-
-
-@pytest.mark.asyncio
-async def test_wrong_secret_is_not_found_and_grants_nothing(
-    client: AsyncClient, db_session: Session
-) -> None:
-    provider = FakePaymentProvider()
-    user, _, checkout = await start_payment(client, db_session, provider)
-    provider.statuses[checkout] = StkStatus(0, Decimal("50"), "RCPT999XYZ")
-
     response = await client.post(
-        f"{CALLBACK_URL}/wrong-secret-value-123", json=callback_body(checkout)
+        f"{CALLBACK_URL}/{SECRET}",
+        json=callback_body(checkout),
     )
 
-    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert response.status_code == status.HTTP_200_OK, response.text
+    assert response.json() == {"ResultCode": 0, "ResultDesc": "Accepted"}
+
+    ingress = db_session.scalar(
+        select(PaymentCallbackIngress).where(
+            PaymentCallbackIngress.provider_reference == checkout,
+        )
+    )
+    assert ingress is not None
+    assert ingress.provider == provider.name
+    assert ingress.provider_environment == provider.environment
+    assert ingress.status == "received"
+    assert ingress.callback_data == {
+        "result_code": 0,
+        "amount": "50.0",
+        "receipt": "RCPT999XYZ",
+    }
+
     assert await credits(client, db_session, user) == 0
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_secret_disables_the_endpoint(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+async def test_duplicate_callback_creates_only_one_ingress_record(
+    client: AsyncClient,
+    db_session: Session,
 ) -> None:
-    app.dependency_overrides[get_payment_provider] = lambda: FakePaymentProvider()
-    monkeypatch.setattr(settings, "payment_callback_secret", None)
+    provider = FakePaymentProvider()
+    _, _, checkout = await start_payment(client, db_session, provider)
+    body = callback_body(checkout)
 
-    response = await client.post(f"{CALLBACK_URL}/{SECRET}", json=callback_body("x"))
+    first = await client.post(f"{CALLBACK_URL}/{SECRET}", json=body)
+    replay = await client.post(f"{CALLBACK_URL}/{SECRET}", json=body)
 
-    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert first.status_code == status.HTTP_200_OK, first.text
+    assert replay.status_code == status.HTTP_200_OK, replay.text
+
+    count = db_session.scalar(
+        select(func.count())
+        .select_from(PaymentCallbackIngress)
+        .where(
+            PaymentCallbackIngress.provider == provider.name,
+            PaymentCallbackIngress.provider_environment == provider.environment,
+            PaymentCallbackIngress.provider_reference == checkout,
+        )
+    )
+    assert count == 1
 
 
 @pytest.mark.asyncio
-async def test_malformed_callback_is_a_bad_request(client: AsyncClient) -> None:
-    app.dependency_overrides[get_payment_provider] = lambda: FakePaymentProvider()
+async def test_callback_ingress_does_not_store_raw_phone_metadata(
+    client: AsyncClient,
+    db_session: Session,
+) -> None:
+    provider = FakePaymentProvider()
+    _, _, checkout = await start_payment(client, db_session, provider)
 
-    response = await client.post(f"{CALLBACK_URL}/{SECRET}", json={"Body": {}})
+    response = await client.post(
+        f"{CALLBACK_URL}/{SECRET}",
+        json=callback_body(checkout),
+    )
 
-    assert response.status_code == status.HTTP_400_BAD_REQUEST
-    assert response.json()["error"]["code"] == "MALFORMED_CALLBACK"
+    assert response.status_code == status.HTTP_200_OK
+
+    ingress = db_session.scalar(
+        select(PaymentCallbackIngress).where(
+            PaymentCallbackIngress.provider_reference == checkout,
+        )
+    )
+    assert ingress is not None
+    assert "phone" not in str(ingress.callback_data).lower()
+    assert "254712345678" not in str(ingress.callback_data)
 
 
 @pytest.mark.asyncio
-async def test_failed_callback_marks_payment_failed_without_credits(
-    client: AsyncClient, db_session: Session
+async def test_failed_callback_is_accepted_without_immediately_changing_payment(
+    client: AsyncClient,
+    db_session: Session,
 ) -> None:
     provider = FakePaymentProvider()
     user, payment_id, checkout = await start_payment(client, db_session, provider)
 
-    response = await client.post(f"{CALLBACK_URL}/{SECRET}", json=callback_body(checkout, code=1))
+    response = await client.post(
+        f"{CALLBACK_URL}/{SECRET}",
+        json=callback_body(checkout, code=1),
+    )
 
-    assert response.status_code == status.HTTP_200_OK
+    assert response.status_code == status.HTTP_200_OK, response.text
+
+    ingress = db_session.scalar(
+        select(PaymentCallbackIngress).where(
+            PaymentCallbackIngress.provider_reference == checkout,
+        )
+    )
+    assert ingress is not None
+    assert ingress.status == "received"
+    assert ingress.callback_data == {
+        "result_code": 1,
+        "amount": None,
+        "receipt": None,
+    }
+
     authenticate_client(client, db_session, user)
     read = await client.get(f"{PAYMENTS_URL}/{payment_id}")
-    assert read.json()["status"] == "failed"
+    assert read.status_code == status.HTTP_200_OK
+    assert read.json()["status"] == "pending"
     assert await credits(client, db_session, user) == 0
+
+
+@pytest.mark.asyncio
+async def test_http_callback_does_not_query_provider_status(
+    client: AsyncClient,
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = FakePaymentProvider()
+    _, _, checkout = await start_payment(client, db_session, provider)
+
+    def unexpected_status_query(*args, **kwargs):
+        raise AssertionError("Provider status must not be queried by the HTTP callback.")
+
+    monkeypatch.setattr(provider, "query_stk_status", unexpected_status_query)
+
+    response = await client.post(
+        f"{CALLBACK_URL}/{SECRET}",
+        json=callback_body(checkout),
+    )
+
+    assert response.status_code == status.HTTP_200_OK, response.text
+
+
+@pytest.mark.asyncio
+async def test_wrong_secret_is_not_found_and_creates_no_ingress(
+    client: AsyncClient,
+    db_session: Session,
+) -> None:
+    provider = FakePaymentProvider()
+    _, _, checkout = await start_payment(client, db_session, provider)
+
+    response = await client.post(
+        f"{CALLBACK_URL}/wrong-secret-value-123",
+        json=callback_body(checkout),
+    )
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    ingress = db_session.scalar(
+        select(PaymentCallbackIngress).where(
+            PaymentCallbackIngress.provider_reference == checkout,
+        )
+    )
+    assert ingress is None
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_secret_disables_the_endpoint(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app.dependency_overrides[get_payment_provider] = lambda: FakePaymentProvider()
+    monkeypatch.setattr(settings, "payment_callback_secret", None)
+
+    response = await client.post(
+        f"{CALLBACK_URL}/{SECRET}",
+        json=callback_body("checkout-unconfigured"),
+    )
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+@pytest.mark.asyncio
+async def test_malformed_callback_is_a_bad_request(
+    client: AsyncClient,
+    db_session: Session,
+) -> None:
+    app.dependency_overrides[get_payment_provider] = lambda: FakePaymentProvider()
+
+    response = await client.post(
+        f"{CALLBACK_URL}/{SECRET}",
+        json={"Body": {}},
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["error"]["code"] == "MALFORMED_CALLBACK"
+
+    count = db_session.scalar(select(func.count()).select_from(PaymentCallbackIngress))
+    assert count == 0

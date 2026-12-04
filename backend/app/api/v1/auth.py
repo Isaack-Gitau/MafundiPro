@@ -19,6 +19,10 @@ from app.schemas.auth import (
     RegistrationCreate,
     RegistrationRead,
 )
+from app.schemas.verification import (
+    RegistrationVerificationCreate,
+    RegistrationVerificationRead,
+)
 from app.services.authentication import authenticate_user
 from app.services.login_rate_limits import (
     LoginRateLimitExceeded,
@@ -26,11 +30,23 @@ from app.services.login_rate_limits import (
     record_failed_login,
     reset_username_ip_rate_limit,
 )
-from app.services.registration import RegistrationConflictError, register_user
+from app.services.registration import (
+    RegistrationConfigurationError,
+    RegistrationConflictError,
+    register_user,
+)
+from app.services.registration_verification import (
+    verify_registration_challenge,
+)
 from app.services.sessions import (
     SessionNotEligibleError,
     create_session,
     revoke_session,
+)
+from app.services.verification_rate_limits import (
+    VerificationRateLimitExceeded,
+    check_verification_rate_limit,
+    record_failed_verification,
 )
 
 router = APIRouter()
@@ -121,7 +137,7 @@ def register(
     registration: RegistrationCreate,
     db: DatabaseSession,
 ) -> RegistrationRead:
-    """Register an account that must complete phone verification."""
+    """Register an account that must complete its selected verification method."""
     try:
         user = register_user(db, registration)
         db.commit()
@@ -133,8 +149,75 @@ def register(
             code="REGISTRATION_CONFLICT",
             message="An account with these details already exists.",
         ) from exc
+    except RegistrationConfigurationError as exc:
+        db.rollback()
+        raise AppError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="VERIFICATION_DELIVERY_UNAVAILABLE",
+            message="Registration verification is temporarily unavailable.",
+        ) from exc
 
     return RegistrationRead.model_validate(user)
+
+
+@router.post(
+    "/verify-registration",
+    response_model=RegistrationVerificationRead,
+    summary="Verify registration and activate an account",
+)
+def verify_registration(
+    verification: RegistrationVerificationCreate,
+    request: Request,
+    db: DatabaseSession,
+) -> RegistrationVerificationRead:
+    """Verify a registration code and activate the pending account."""
+    _validate_origin(request)
+    client_ip = _client_ip(request)
+
+    try:
+        check_verification_rate_limit(
+            db,
+            verification.challenge_id,
+            client_ip,
+        )
+    except VerificationRateLimitExceeded as exc:
+        raise AppError(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="VERIFICATION_RATE_LIMITED",
+            message="Too many verification attempts. Please try again later.",
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except ValueError as exc:
+        raise AppError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="CLIENT_ADDRESS_INVALID",
+            message="The client address could not be validated.",
+        ) from exc
+
+    user = verify_registration_challenge(
+        db,
+        challenge_id=verification.challenge_id,
+        code=verification.code,
+    )
+
+    if user is None:
+        record_failed_verification(
+            db,
+            verification.challenge_id,
+            client_ip,
+        )
+        db.commit()
+
+        raise AppError(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="INVALID_VERIFICATION",
+            message="The verification code is invalid or expired.",
+        )
+
+    db.commit()
+    db.refresh(user)
+
+    return RegistrationVerificationRead.model_validate(user)
 
 
 @router.post(
@@ -155,7 +238,7 @@ def login(
     try:
         check_login_rate_limit(
             db,
-            credentials.username,
+            credentials.login_identifier,
             client_ip,
         )
     except LoginRateLimitExceeded as exc:
@@ -168,14 +251,14 @@ def login(
 
     user = authenticate_user(
         db,
-        credentials.username,
+        credentials.login_identifier,
         credentials.password,
     )
 
     if user is None:
         record_failed_login(
             db,
-            credentials.username,
+            credentials.login_identifier,
             client_ip,
         )
         db.commit()
@@ -184,7 +267,7 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="INVALID_CREDENTIALS",
             message=(
-                "The username or password is incorrect, or the account is not eligible to sign in."
+                "Invalid username, phone number, or password, or account not eligible to sign in."
             ),
         )
 
@@ -195,7 +278,7 @@ def login(
 
         record_failed_login(
             db,
-            credentials.username,
+            credentials.login_identifier,
             client_ip,
         )
         db.commit()
@@ -204,13 +287,13 @@ def login(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="INVALID_CREDENTIALS",
             message=(
-                "The username or password is incorrect, or the account is not eligible to sign in."
+                "Invalid username, phone number, or password, or account not eligible to sign in."
             ),
         ) from None
 
     reset_username_ip_rate_limit(
         db,
-        credentials.username,
+        credentials.login_identifier,
         client_ip,
     )
 

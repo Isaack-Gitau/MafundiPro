@@ -51,38 +51,43 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
 
-    try:
-        provider = get_payment_provider()
-    except AppError:
-        print("Payment provider is not available; nothing was reconciled.")
-        return 2
-
     with SessionLocal() as db:
         payment_ids = find_due_payment_ids(
             db, min_age=timedelta(minutes=args.min_age_minutes), limit=args.limit
         )
 
     outcomes: Counter[str] = Counter()
-    for payment_id in payment_ids:
+
+    if args.dry_run:
+        # A dry run is strictly read-only and must not contact the provider.
+        print(
+            "DRY RUN - no provider calls or database writes. "
+            f"Would reconcile {len(payment_ids)} pending payment(s)."
+        )
+    else:
         try:
-            with SessionLocal() as db:
-                outcome = reconcile_payment(db, provider, payment_id)
-                if args.dry_run:
-                    db.rollback()
-                else:
+            provider = get_payment_provider()
+        except AppError:
+            print("Payment provider is not available; nothing was reconciled.")
+            return 2
+
+        for payment_id in payment_ids:
+            try:
+                with SessionLocal() as db:
+                    outcome = reconcile_payment(db, provider, payment_id)
                     db.commit()
-        except Exception as exc:  # keep going; one bad payment must not block the rest
-            print(f"Error reconciling {payment_id}: {type(exc).__name__}")
-            outcome = "error"
-        outcomes[outcome] += 1
+            except Exception as exc:  # keep going; one bad payment must not block the rest
+                print(f"Error reconciling {payment_id}: {type(exc).__name__}")
+                outcome = "error"
+            outcomes[outcome] += 1
 
     with SessionLocal() as db:
         anomalies = find_anomalies(db, delayed_after=timedelta(hours=args.delayed_after_hours))
 
-    mode = "DRY RUN - nothing was written. " if args.dry_run else ""
-    print(f"{mode}Checked {len(payment_ids)} pending payment(s).")
-    for outcome, count in sorted(outcomes.items()):
-        print(f"  {outcome}: {count}")
+    if not args.dry_run:
+        print(f"Reconciled {len(payment_ids)} pending payment(s).")
+        for outcome, count in sorted(outcomes.items()):
+            print(f"  {outcome}: {count}")
 
     flagged = {key: ids for key, ids in anomalies.items() if ids}
     if flagged:

@@ -8,6 +8,10 @@ class PaymentProviderError(Exception):
     """Raised when a payment provider cannot start or confirm a payment."""
 
 
+class InvalidPaymentProviderResponse(PaymentProviderError):
+    """Raised when a provider returns a malformed status response."""
+
+
 @dataclass(frozen=True)
 class StkPushRequest:
     amount: Decimal
@@ -30,6 +34,35 @@ class StkStatus:
     receipt: str | None = None
 
 
+def validate_stk_status(status: object) -> StkStatus:
+    """Validate a provider status response before it can affect a payment."""
+    if not isinstance(status, StkStatus):
+        raise InvalidPaymentProviderResponse("Malformed provider status response.")
+
+    if (
+        not isinstance(status.result_code, int)
+        or isinstance(status.result_code, bool)
+        or status.result_code < 0
+    ):
+        raise InvalidPaymentProviderResponse("Malformed provider status response.")
+
+    if status.amount is not None and (
+        not isinstance(status.amount, Decimal)
+        or not status.amount.is_finite()
+        or status.amount <= 0
+    ):
+        raise InvalidPaymentProviderResponse("Malformed provider status response.")
+
+    if status.receipt is not None and (
+        not isinstance(status.receipt, str)
+        or not status.receipt.strip()
+        or len(status.receipt) > 40
+    ):
+        raise InvalidPaymentProviderResponse("Malformed provider status response.")
+
+    return status
+
+
 @dataclass(frozen=True)
 class StkCallback:
     checkout_request_id: str
@@ -40,33 +73,78 @@ class StkCallback:
 
 def parse_stk_callback(payload: object) -> StkCallback:
     """Parse an STK callback strictly, raising PaymentProviderError if malformed."""
-    try:
-        body = payload["Body"]["stkCallback"]  # type: ignore[index]
-        checkout = body["CheckoutRequestID"]
-        result_code = int(body["ResultCode"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise PaymentProviderError("Malformed callback payload.") from exc
+    if not isinstance(payload, dict):
+        raise PaymentProviderError("Malformed callback payload.")
 
-    if not isinstance(checkout, str) or not 0 < len(checkout) <= 160:
+    body = payload.get("Body")
+    if not isinstance(body, dict):
+        raise PaymentProviderError("Malformed callback payload.")
+
+    body = body.get("stkCallback")
+    if not isinstance(body, dict):
+        raise PaymentProviderError("Malformed callback payload.")
+
+    checkout = body.get("CheckoutRequestID")
+    result_code = body.get("ResultCode")
+
+    if (
+        not isinstance(checkout, str)
+        or not checkout.strip()
+        or len(checkout) > 160
+        or not isinstance(result_code, int)
+        or isinstance(result_code, bool)
+    ):
         raise PaymentProviderError("Malformed callback payload.")
 
     amount: Decimal | None = None
     receipt: str | None = None
-    metadata = body.get("CallbackMetadata")
-    items = metadata.get("Item") if isinstance(metadata, dict) else None
-    if isinstance(items, list):
+    if "CallbackMetadata" in body:
+        metadata = body["CallbackMetadata"]
+        if not isinstance(metadata, dict):
+            raise PaymentProviderError("Malformed callback payload.")
+
+        items = metadata.get("Item")
+        if not isinstance(items, list):
+            raise PaymentProviderError("Malformed callback payload.")
+
+        seen_amount = False
+        seen_receipt = False
+
         for item in items:
             if not isinstance(item, dict):
-                continue
-            name, value = item.get("Name"), item.get("Value")
-            if name == "Amount" and value is not None:
+                raise PaymentProviderError("Malformed callback payload.")
+
+            name = item.get("Name")
+            value = item.get("Value")
+
+            if name == "Amount":
+                if seen_amount or isinstance(value, bool):
+                    raise PaymentProviderError("Malformed callback payload.")
+                if not isinstance(value, (int, float, Decimal)):
+                    raise PaymentProviderError("Malformed callback payload.")
+
                 try:
-                    amount = Decimal(str(value))
-                except InvalidOperation as exc:
+                    parsed_amount = Decimal(str(value))
+                except (InvalidOperation, ValueError, TypeError) as exc:
                     raise PaymentProviderError("Malformed callback payload.") from exc
-            elif name == "MpesaReceiptNumber" and isinstance(value, str):
-                if 0 < len(value) <= 40:
-                    receipt = value
+
+                if not parsed_amount.is_finite() or parsed_amount <= 0:
+                    raise PaymentProviderError("Malformed callback payload.")
+
+                amount = parsed_amount
+                seen_amount = True
+
+            elif name == "MpesaReceiptNumber":
+                if (
+                    seen_receipt
+                    or not isinstance(value, str)
+                    or not value.strip()
+                    or len(value) > 40
+                ):
+                    raise PaymentProviderError("Malformed callback payload.")
+
+                receipt = value
+                seen_receipt = True
 
     return StkCallback(
         checkout_request_id=checkout,

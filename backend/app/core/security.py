@@ -62,12 +62,12 @@ def hash_login_rate_limit_key(
     scope: str,
     identifier: str,
 ) -> str:
-    """Return a scope-separated HMAC-SHA256 login rate-limit identifier."""
+    """Return a scope-separated HMAC-SHA256 rate-limit identifier."""
     if not isinstance(secret_key, str) or not secret_key:
         raise ValueError("The HMAC secret must be a non-empty string.")
 
-    if scope not in {"username_ip", "ip"}:
-        raise ValueError("Unsupported login rate-limit scope.")
+    if scope not in {"username_ip", "ip", "verification_ip", "challenge_ip"}:
+        raise ValueError("Unsupported rate-limit scope.")
 
     if not isinstance(identifier, str) or not identifier:
         raise ValueError("The rate-limit identifier must be non-empty.")

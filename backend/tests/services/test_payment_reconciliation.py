@@ -10,10 +10,19 @@ from sqlalchemy.orm import Session
 from app.database.session import engine
 from app.models.employer import EmployerProfile
 from app.models.identity import User
-from app.models.job_advertisement import Payment, PaymentEvent
+from app.models.job_advertisement import (
+    Payment,
+    PaymentEvent,
+    PaymentInitiationOutbox,
+)
 from app.services.employers import create_employer_profile
 from app.services.job_advertisements import get_employer_posting_credit_balance
 from app.services.payment_callbacks import process_mpesa_callback
+from app.services.payment_dispatch import (
+    build_stk_push_request,
+    claim_next_payment,
+    record_submission_success,
+)
 from app.services.payment_providers import FakePaymentProvider, StkStatus
 from app.services.payment_reconciliation import (
     find_anomalies,
@@ -63,6 +72,12 @@ def start(db: Session, user: User, provider: FakePaymentProvider) -> Payment:
         idempotency_key=f"key-{uuid4().hex}",
         provider=provider,
     )
+    claim = claim_next_payment(db, provider)
+    assert claim is not None
+
+    result = provider.initiate_stk_push(build_stk_push_request(claim))
+    assert record_submission_success(db, claim, result)
+    db.flush()
     return payment
 
 
@@ -250,3 +265,94 @@ def test_anomalies_flag_grants_without_success_and_mismatches(db_session: Sessio
 
     assert orphaned.id in report["ledger_without_success"]
     assert mismatched.id in report["grant_mismatch"]
+
+
+@pytest.mark.parametrize("outbox_status", ["queued", "processing"])
+def test_pending_without_reference_is_not_an_anomaly_while_outbox_is_active(
+    db_session: Session,
+    outbox_status: str,
+) -> None:
+    user, _ = create_test_employer(db_session)
+    payment, _ = initiate_payment(
+        db_session,
+        user.id,
+        purpose=INITIAL_PURPOSE,
+        payer_phone="0712345678",
+        idempotency_key=f"key-{uuid4().hex}",
+        provider=FakePaymentProvider(),
+    )
+
+    outbox = db_session.query(PaymentInitiationOutbox).filter_by(payment_id=payment.id).one()
+    outbox.status = outbox_status
+    if outbox_status == "processing":
+        outbox.claimed_at = datetime.now(UTC)
+    db_session.flush()
+
+    report = find_anomalies(db_session)
+
+    assert payment.id not in report["pending_without_reference"]
+
+
+@pytest.mark.parametrize("outbox_status", ["submitted", "failed", "uncertain"])
+def test_pending_without_reference_flags_inactive_outbox_states(
+    db_session: Session,
+    outbox_status: str,
+) -> None:
+    user, _ = create_test_employer(db_session)
+    payment, _ = initiate_payment(
+        db_session,
+        user.id,
+        purpose=INITIAL_PURPOSE,
+        payer_phone="0712345678",
+        idempotency_key=f"key-{uuid4().hex}",
+        provider=FakePaymentProvider(),
+    )
+
+    outbox = db_session.query(PaymentInitiationOutbox).filter_by(payment_id=payment.id).one()
+    outbox.status = outbox_status
+    db_session.flush()
+
+    report = find_anomalies(db_session)
+
+    assert payment.id in report["pending_without_reference"]
+
+
+def test_pending_without_reference_flags_payment_without_outbox(
+    db_session: Session,
+) -> None:
+    user, _ = create_test_employer(db_session)
+    payment, _ = initiate_payment(
+        db_session,
+        user.id,
+        purpose=INITIAL_PURPOSE,
+        payer_phone="0712345678",
+        idempotency_key=f"key-{uuid4().hex}",
+        provider=FakePaymentProvider(),
+    )
+
+    outbox = db_session.query(PaymentInitiationOutbox).filter_by(payment_id=payment.id).one()
+    db_session.delete(outbox)
+    db_session.flush()
+
+    report = find_anomalies(db_session)
+
+    assert payment.id in report["pending_without_reference"]
+
+
+def test_malformed_provider_status_requires_review(db_session: Session) -> None:
+    user, employer = create_test_employer(db_session)
+    provider = FakePaymentProvider()
+    payment = start(db_session, user, provider)
+    provider.statuses[payment.provider_reference] = StkStatus(result_code=True)
+
+    outcome = reconcile_payment(db_session, provider, payment.id)
+
+    assert outcome == "needs_review"
+    assert payment.status == "pending"
+    assert get_employer_posting_credit_balance(db_session, employer.id) == 0
+    event = (
+        db_session.query(PaymentEvent)
+        .filter_by(payment_id=payment.id, event_type="status_query")
+        .one()
+    )
+    assert event.outcome == "invalid_provider_response"

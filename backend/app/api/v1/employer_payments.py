@@ -9,6 +9,10 @@ from app.api.dependencies.payments import get_payment_provider
 from app.core.errors import AppError
 from app.models.job_advertisement import Payment
 from app.schemas.payments import PaymentCreate, PaymentPurpose, PaymentRead, PaymentStatus
+from app.services.account_eligibility import (
+    AccountEligibilityError,
+    PhoneVerificationRequiredError,
+)
 from app.services.payment_providers import PaymentProvider
 from app.services.payments import (
     PaymentConflictError,
@@ -20,6 +24,22 @@ from app.services.payments import (
 )
 
 router = APIRouter()
+
+
+def _translate_account_eligibility_error(exc: AccountEligibilityError) -> AppError:
+    """Translate account eligibility failures into standard API errors."""
+    if isinstance(exc, PhoneVerificationRequiredError):
+        return AppError(
+            status_code=403,
+            code="PHONE_VERIFICATION_REQUIRED",
+            message="Phone verification is required to use this feature.",
+        )
+
+    return AppError(
+        status_code=403,
+        code="ACCOUNT_NOT_ELIGIBLE",
+        message="This account is not eligible to use this feature.",
+    )
 
 
 def _translate_payment_error(exc: PaymentError) -> AppError:
@@ -59,7 +79,7 @@ def _serialize(payment: Payment) -> PaymentRead:
     "",
     response_model=PaymentRead,
     status_code=status.HTTP_201_CREATED,
-    summary="Start a posting-credit payment",
+    summary="Queue a posting-credit payment",
 )
 def create_payment(
     payload: PaymentCreate,
@@ -68,7 +88,7 @@ def create_payment(
     db: DatabaseSession,
     provider: Annotated[PaymentProvider, Depends(get_payment_provider)],
 ) -> PaymentRead:
-    """Create a pending payment and prompt the payer. Credits arrive after verification."""
+    """Queue a payment for provider submission. Credits require verified confirmation."""
     try:
         payment, created = initiate_payment(
             db,
@@ -79,18 +99,15 @@ def create_payment(
             provider=provider,
         )
         db.commit()
+    except AccountEligibilityError as exc:
+        db.rollback()
+        raise _translate_account_eligibility_error(exc) from exc
     except PaymentError as exc:
         db.rollback()
         raise _translate_payment_error(exc) from exc
 
     if not created:
         response.status_code = status.HTTP_200_OK
-    elif payment.status == "failed":
-        raise AppError(
-            status_code=502,
-            code="PAYMENT_PROVIDER_ERROR",
-            message="The payment could not be started. Please try again.",
-        )
 
     return _serialize(payment)
 
@@ -107,6 +124,9 @@ def read_payment(
 ) -> PaymentRead:
     try:
         payment = get_employer_payment(db, current_user.id, payment_id)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        raise _translate_account_eligibility_error(exc) from exc
     except PaymentError as exc:
         raise _translate_payment_error(exc) from exc
 

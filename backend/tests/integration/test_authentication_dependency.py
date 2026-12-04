@@ -110,6 +110,7 @@ def create_authenticated_user(
     db: Session,
     password_hash: str,
     *,
+    verified_by_email: bool = False,
     session_created_at: datetime | None = None,
     revoked: bool = False,
 ) -> tuple[User, str]:
@@ -123,7 +124,8 @@ def create_authenticated_user(
         phone_number=f"+2547{uuid4().int % 100_000_000:08d}",
         password_hash=password_hash,
         account_status="active",
-        phone_verified_at=datetime.now(UTC),
+        phone_verified_at=None if verified_by_email else datetime.now(UTC),
+        email_verified_at=datetime.now(UTC) if verified_by_email else None,
     )
 
     db.add(user)
@@ -419,3 +421,24 @@ async def test_protected_post_accepts_valid_browser_csrf_pair(
 
     assert response.status_code == 200
     assert response.json()["id"] == str(user.id)
+
+
+async def test_protected_get_accepts_email_verified_account(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user, session_token = create_authenticated_user(
+        db_session,
+        valid_password_hash,
+        verified_by_email=True,
+    )
+    authenticate_client(client, session_token)
+
+    response = await client.get("/protected")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "id": str(user.id),
+        "username": user.username,
+    }

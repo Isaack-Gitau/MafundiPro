@@ -51,6 +51,7 @@ def db_session(session_test_engine) -> Generator[Session]:
 def create_active_user(
     db: Session,
     *,
+    email_verified: bool = False,
     account_status: str = "active",
     verified: bool = True,
 ) -> User:
@@ -64,6 +65,7 @@ def create_active_user(
         password_hash="test-password-hash",
         account_status=account_status,
         phone_verified_at=datetime.now(UTC) if verified else None,
+        email_verified_at=datetime.now(UTC) if email_verified else None,
     )
     db.add(user)
     db.flush()
@@ -278,3 +280,18 @@ def test_session_rejects_naive_timestamps(db_session: Session) -> None:
 
     with pytest.raises(ValueError, match="timezone-aware"):
         create_session(db_session, user.id, now=naive_time)
+
+
+def test_create_session_for_email_verified_user(
+    db_session: Session,
+) -> None:
+    user = create_active_user(
+        db_session,
+        verified=False,
+        email_verified=True,
+    )
+
+    token, user_session = create_session(db_session, user.id)
+
+    assert token
+    assert user_session.user_id == user.id

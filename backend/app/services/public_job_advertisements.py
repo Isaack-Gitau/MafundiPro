@@ -268,6 +268,7 @@ def search_public_job_advertisements(
     page_size: int = 20,
 ) -> PublicJobAdvertisementPage:
     """Search published, unexpired advertisements with database pagination."""
+
     if page < 1:
         raise ValueError("Page must be at least 1.")
 

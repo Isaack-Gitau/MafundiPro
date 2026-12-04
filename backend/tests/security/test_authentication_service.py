@@ -53,6 +53,7 @@ def create_user(
     db: Session,
     password_hash: str,
     *,
+    email_verified: bool = False,
     username: str | None = None,
     account_status: str = "active",
     verified: bool = True,
@@ -69,6 +70,7 @@ def create_user(
         password_hash=password_hash,
         account_status=account_status,
         phone_verified_at=datetime.now(UTC) if verified else None,
+        email_verified_at=datetime.now(UTC) if email_verified else None,
     )
     db.add(user)
     db.flush()
@@ -207,3 +209,50 @@ def test_successful_authentication_rehashes_outdated_password(
         "Correct-Horse-Battery-2026!",
         user.password_hash,
     )
+
+
+def test_phone_number_lookup_authenticates_user(
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+
+    authenticated = authenticate_user(
+        db_session,
+        user.phone_number,
+        "Correct-Horse-Battery-2026!",
+    )
+
+    assert authenticated is not None
+    assert authenticated.id == user.id
+
+
+def test_unknown_phone_number_is_rejected(db_session: Session) -> None:
+    authenticated = authenticate_user(
+        db_session,
+        "+254712345678",
+        "Correct-Horse-Battery-2026!",
+    )
+
+    assert authenticated is None
+
+
+def test_active_email_verified_user_can_authenticate(
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(
+        db_session,
+        valid_password_hash,
+        verified=False,
+        email_verified=True,
+    )
+
+    authenticated = authenticate_user(
+        db_session,
+        user.username,
+        "Correct-Horse-Battery-2026!",
+    )
+
+    assert authenticated is not None
+    assert authenticated.id == user.id

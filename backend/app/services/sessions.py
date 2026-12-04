@@ -67,7 +67,7 @@ def create_session(
     *,
     now: datetime | None = None,
 ) -> tuple[str, UserSession]:
-    """Create a session for an active, phone-verified account."""
+    """Create a session for an active account verified by phone or email."""
     current_time = _current_time(now)
 
     user = db.scalar(
@@ -77,7 +77,11 @@ def create_session(
         .execution_options(populate_existing=True)
     )
 
-    if user is None or user.account_status != "active" or user.phone_verified_at is None:
+    if (
+        user is None
+        or user.account_status != "active"
+        or (user.phone_verified_at is None and user.email_verified_at is None)
+    ):
         raise SessionNotEligibleError("This account is not eligible for authentication.")
 
     absolute_expires_at = current_time + timedelta(
@@ -128,7 +132,11 @@ def get_valid_session(
         db.flush()
         return None
 
-    if user is None or user.account_status != "active" or user.phone_verified_at is None:
+    if (
+        user is None
+        or user.account_status != "active"
+        or (user.phone_verified_at is None and user.email_verified_at is None)
+    ):
         user_session.revoked_at = current_time
         db.flush()
         return None

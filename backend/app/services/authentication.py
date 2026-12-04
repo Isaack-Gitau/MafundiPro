@@ -11,13 +11,16 @@ _DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(32))
 
 def authenticate_user(
     db: Session,
-    username: str,
+    identifier: str,
     password: str,
 ) -> User | None:
-    """Authenticate an active, phone-verified user without exposing account state."""
-    username_key = username.strip().casefold()
+    """Authenticate an eligible user by username or canonical Kenyan phone number."""
+    normalized_identifier = identifier.strip()
 
-    user = db.scalar(select(User).where(User.username_key == username_key))
+    if normalized_identifier.startswith("+254"):
+        user = db.scalar(select(User).where(User.phone_number == normalized_identifier))
+    else:
+        user = db.scalar(select(User).where(User.username_key == normalized_identifier.casefold()))
 
     password_hash = user.password_hash if user is not None else _DUMMY_PASSWORD_HASH
 
@@ -27,7 +30,7 @@ def authenticate_user(
         user is None
         or not password_is_valid
         or user.account_status != "active"
-        or user.phone_verified_at is None
+        or (user.phone_verified_at is None and user.email_verified_at is None)
     ):
         return None
 

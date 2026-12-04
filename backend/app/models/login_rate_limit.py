@@ -22,7 +22,7 @@ class LoginRateLimit(Base):
     __tablename__ = "login_rate_limits"
     __table_args__ = (
         CheckConstraint(
-            "scope IN ('username_ip', 'ip')",
+            "scope IN ('username_ip', 'ip', 'verification_ip', 'challenge_ip')",
             name="ck_login_rate_limits_scope",
         ),
         CheckConstraint(

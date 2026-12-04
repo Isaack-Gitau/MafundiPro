@@ -2,7 +2,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from cryptography.fernet import Fernet
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -22,6 +23,7 @@ class Settings(BaseSettings):
     postgres_password: str
 
     auth_secret_key: SecretStr
+    verification_delivery_encryption_key: SecretStr | None = None
 
     session_idle_timeout_minutes: int = 30
     session_absolute_timeout_days: int = 7
@@ -35,6 +37,10 @@ class Settings(BaseSettings):
     login_rate_limit_ip_attempts: int = Field(default=30, ge=1)
     login_rate_limit_window_minutes: int = Field(default=15, ge=1)
 
+    verification_rate_limit_ip_attempts: int = Field(default=30, ge=1)
+    verification_rate_limit_challenge_ip_attempts: int = Field(default=5, ge=1)
+    verification_rate_limit_window_minutes: int = Field(default=15, ge=1)
+
     payment_provider: str = "fake"
     payment_callback_secret: SecretStr | None = None
 
@@ -44,6 +50,25 @@ class Settings(BaseSettings):
         case_sensitive=False,
         extra="ignore",
     )
+
+    @field_validator("verification_delivery_encryption_key")
+    @classmethod
+    def validate_verification_delivery_encryption_key(
+        cls,
+        value: SecretStr | None,
+    ) -> SecretStr | None:
+        """Accept only valid Fernet keys when delivery encryption is configured."""
+        if value is None:
+            return None
+
+        try:
+            Fernet(value.get_secret_value().encode("ascii"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                "VERIFICATION_DELIVERY_ENCRYPTION_KEY must be a valid Fernet key."
+            ) from exc
+
+        return value
 
     @property
     def allowed_frontend_origins(self) -> tuple[str, ...]:

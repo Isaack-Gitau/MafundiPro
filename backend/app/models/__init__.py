@@ -1,5 +1,11 @@
 from app.models.employer import EmployerProfile
-from app.models.identity import PhoneVerification, User, UserRole, UserSession
+from app.models.identity import (
+    User,
+    UserRole,
+    UserSession,
+    VerificationChallenge,
+    VerificationDeliveryOutbox,
+)
 from app.models.job_advertisement import (
     EmployerPostingCreditEntry,
     JobAdSettingChange,
@@ -8,11 +14,15 @@ from app.models.job_advertisement import (
     JobAdvertisementAudit,
     JobAdvertisementContactMethod,
     Payment,
+    PaymentCallbackInbox,
     PaymentEvent,
+    PaymentInitiationOutbox,
     PaymentRefund,
 )
 from app.models.location import Location
 from app.models.login_rate_limit import LoginRateLimit
+from app.models.payment_callback_ingress import PaymentCallbackIngress
+from app.models.payment_receipt import PaymentReceipt
 from app.models.taxonomy import Category, Skill
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
 
@@ -27,10 +37,15 @@ __all__ = [
     "Location",
     "LoginRateLimit",
     "Payment",
+    "PaymentCallbackIngress",
+    "PaymentCallbackInbox",
+    "PaymentInitiationOutbox",
     "JobAdSettingChange",
     "PaymentEvent",
+    "PaymentReceipt",
     "PaymentRefund",
-    "PhoneVerification",
+    "VerificationChallenge",
+    "VerificationDeliveryOutbox",
     "Skill",
     "User",
     "UserRole",
@@ -38,4 +53,26 @@ __all__ = [
     "WorkerProfile",
     "WorkerProfession",
     "WorkerSkill",
+]
+
+from app.models.worker_subscription import (
+    WorkerSubscription,
+    WorkerSubscriptionCallbackInbox,
+    WorkerSubscriptionPayment,
+    WorkerSubscriptionPaymentEvent,
+    WorkerSubscriptionPaymentOutbox,
+    WorkerSubscriptionPeriod,
+    WorkerSubscriptionSettingChange,
+    WorkerSubscriptionSettings,
+)
+
+__all__ += [
+    "WorkerSubscription",
+    "WorkerSubscriptionCallbackInbox",
+    "WorkerSubscriptionPayment",
+    "WorkerSubscriptionPaymentEvent",
+    "WorkerSubscriptionPaymentOutbox",
+    "WorkerSubscriptionPeriod",
+    "WorkerSubscriptionSettingChange",
+    "WorkerSubscriptionSettings",
 ]

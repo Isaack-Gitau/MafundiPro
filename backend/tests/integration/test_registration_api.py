@@ -201,3 +201,77 @@ async def test_registration_does_not_authenticate_user(
 
     assert response.status_code == 201
     assert "mafundipro_session" not in response.cookies
+
+
+async def test_registration_response_exposes_verification_state(
+    client: AsyncClient,
+    registration_details: dict[str, str],
+) -> None:
+    response = await client.post(
+        "/api/v1/auth/register",
+        json=registration_details,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["email"] is None
+    assert data["registration_verification_channel"] == "whatsapp"
+    assert data["phone_verified_at"] is None
+    assert data["email_verified_at"] is None
+
+    assert "verification_code" not in data
+    assert "code" not in data
+    assert "encrypted_payload" not in data
+
+
+async def test_registration_accepts_email_verification_channel(
+    client: AsyncClient,
+    registration_details: dict[str, str],
+) -> None:
+    registration = registration_details.copy()
+    registration["email"] = "Registration.Test@example.com"
+    registration["verification_channel"] = "email"
+
+    response = await client.post(
+        "/api/v1/auth/register",
+        json=registration,
+    )
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["email"] == "registration.test@example.com"
+    assert data["registration_verification_channel"] == "email"
+    assert data["account_status"] == "pending_verification"
+    assert data["email_verified_at"] is None
+    assert data["phone_verified_at"] is None
+
+    assert "verification_code" not in data
+    assert "encrypted_payload" not in data
+
+
+async def test_registration_fails_safely_without_delivery_encryption_key(
+    client: AsyncClient,
+    registration_details: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "app.services.registration.settings.verification_delivery_encryption_key",
+        None,
+    )
+
+    response = await client.post(
+        "/api/v1/auth/register",
+        json=registration_details,
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "VERIFICATION_DELIVERY_UNAVAILABLE"
+    assert response.headers.get("X-Request-ID")
+
+    response_text = response.text.lower()
+    assert "encryption" not in response_text
+    assert "secret" not in response_text

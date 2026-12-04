@@ -14,8 +14,10 @@ class CurrentUserRead(BaseModel):
     full_name: str
     username: str
     phone_number: str
+    email: str | None
     account_status: Literal["active"]
-    phone_verified_at: datetime
+    phone_verified_at: datetime | None
+    email_verified_at: datetime | None
     created_at: datetime
     updated_at: datetime
     platform_roles: list[Literal["admin", "moderator"]]

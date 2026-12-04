@@ -80,7 +80,11 @@ def get_current_user(
     # Keep the returned ORM object attached to the endpoint's database session.
     user = db.get(User, user_id)
 
-    if user is None or user.account_status != "active" or user.phone_verified_at is None:
+    if (
+        user is None
+        or user.account_status != "active"
+        or (user.phone_verified_at is None and user.email_verified_at is None)
+    ):
         revoke_session(auth_db, session_token)
         auth_db.commit()
         raise AppError(

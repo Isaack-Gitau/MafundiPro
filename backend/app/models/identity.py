@@ -8,6 +8,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     Uuid,
     func,
     text,
@@ -26,8 +27,19 @@ class User(Base):
             "account_status IN ('pending_verification', 'active', 'suspended', 'deactivated')",
             name="ck_users_account_status",
         ),
+        CheckConstraint(
+            "registration_verification_channel IS NULL OR "
+            "registration_verification_channel IN ('whatsapp', 'email')",
+            name="ck_users_registration_verification_channel",
+        ),
         Index("uq_users_username_key", "username_key", unique=True),
         Index("uq_users_phone_number", "phone_number", unique=True),
+        Index(
+            "uq_users_email",
+            func.lower(text("email")),
+            unique=True,
+            postgresql_where=text("email IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -39,6 +51,10 @@ class User(Base):
     username: Mapped[str] = mapped_column(String(30), nullable=False)
     username_key: Mapped[str] = mapped_column(String(30), nullable=False)
     phone_number: Mapped[str] = mapped_column(String(16), nullable=False)
+    email: Mapped[str | None] = mapped_column(
+        String(254),
+        nullable=True,
+    )
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     account_status: Mapped[str] = mapped_column(
         String(30),
@@ -46,7 +62,15 @@ class User(Base):
         default="pending_verification",
         server_default=text("'pending_verification'"),
     )
+    registration_verification_channel: Mapped[str | None] = mapped_column(
+        String(20),
+        nullable=True,
+    )
     phone_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    email_verified_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
     )
@@ -72,7 +96,7 @@ class User(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
-    phone_verifications: Mapped[list["PhoneVerification"]] = relationship(
+    verification_challenges: Mapped[list["VerificationChallenge"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -166,21 +190,118 @@ class UserSession(Base):
     user: Mapped["User"] = relationship(back_populates="sessions")
 
 
-class PhoneVerification(Base):
-    """Represent a hashed, time-limited phone verification challenge."""
+class VerificationDeliveryOutbox(Base):
+    """Store encrypted, durable verification message delivery work."""
 
-    __tablename__ = "phone_verifications"
+    __tablename__ = "verification_delivery_outbox"
     __table_args__ = (
         CheckConstraint(
-            "purpose IN ('registration', 'phone_change')",
-            name="ck_phone_verifications_purpose",
+            "status IN ('queued', 'processing', 'submitted', 'failed', 'uncertain', 'cancelled')",
+            name="ck_verification_delivery_outbox_status",
+        ),
+        CheckConstraint(
+            "attempt_count >= 0",
+            name="ck_verification_delivery_outbox_attempts",
+        ),
+        CheckConstraint(
+            "(status = 'processing') = (claimed_at IS NOT NULL)",
+            name="ck_verification_delivery_outbox_claim",
+        ),
+        CheckConstraint(
+            "(status IN ('queued', 'processing')) = (encrypted_payload IS NOT NULL)",
+            name="ck_verification_delivery_outbox_payload",
+        ),
+        CheckConstraint(
+            "(status = 'submitted') = (submitted_at IS NOT NULL)",
+            name="ck_verification_delivery_outbox_submitted_at",
+        ),
+        Index(
+            "ix_verification_delivery_outbox_dispatch",
+            "status",
+            "available_at",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        primary_key=True,
+        default=uuid4,
+    )
+    challenge_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("verification_challenges.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    encrypted_payload: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="queued",
+        server_default=text("'queued'"),
+    )
+    attempt_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    expires_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+    )
+    claimed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    submitted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(
+        String(500),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class VerificationChallenge(Base):
+    """Represent a hashed, time-limited verification challenge."""
+
+    __tablename__ = "verification_challenges"
+    __table_args__ = (
+        CheckConstraint(
+            "channel IN ('whatsapp', 'email', 'legacy')",
+            name="ck_verification_challenges_channel",
+        ),
+        CheckConstraint(
+            "purpose IN ('registration', 'phone_change', 'email_change')",
+            name="ck_verification_challenges_purpose",
         ),
         CheckConstraint(
             "attempts >= 0",
-            name="ck_phone_verifications_attempts",
+            name="ck_verification_challenges_attempts",
         ),
         Index(
-            "ix_phone_verifications_user_created",
+            "ix_verification_challenges_user_created",
             "user_id",
             "created_at",
         ),
@@ -196,9 +317,22 @@ class PhoneVerification(Base):
         ForeignKey("users.id", ondelete="CASCADE"),
         nullable=False,
     )
-    phone_number: Mapped[str] = mapped_column(String(16), nullable=False)
-    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    purpose: Mapped[str] = mapped_column(String(20), nullable=False)
+    channel: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+    destination: Mapped[str] = mapped_column(
+        String(254),
+        nullable=False,
+    )
+    code_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+    purpose: Mapped[str] = mapped_column(
+        String(30),
+        nullable=False,
+    )
     expires_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -223,4 +357,6 @@ class PhoneVerification(Base):
         server_default=func.now(),
     )
 
-    user: Mapped["User"] = relationship(back_populates="phone_verifications")
+    user: Mapped["User"] = relationship(
+        back_populates="verification_challenges",
+    )

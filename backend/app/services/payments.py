@@ -5,13 +5,13 @@ from sqlalchemy.orm import Session
 
 from app.core.phone import normalize_kenyan_mobile
 from app.models.employer import EmployerProfile
-from app.models.identity import User
-from app.models.job_advertisement import JobAdSettings, Payment
-from app.services.payment_providers import (
-    PaymentProvider,
-    PaymentProviderError,
-    StkPushRequest,
+from app.models.job_advertisement import (
+    JobAdSettings,
+    Payment,
+    PaymentInitiationOutbox,
 )
+from app.services.account_eligibility import require_phone_verified_account
+from app.services.payment_providers import PaymentProvider
 
 INITIAL_PURPOSE = "initial_employer_package"
 ADDITIONAL_PURPOSE = "additional_posting_credit"
@@ -42,11 +42,7 @@ def _get_active_employer(db: Session, user_id: UUID) -> EmployerProfile:
     if employer is None:
         raise PaymentNotFoundError("Create an employer profile before making payments.")
 
-    user = db.get(User, user_id)
-    if user is None or user.account_status != "active":
-        raise PaymentValidationError("An active account is required to make payments.")
-    if user.phone_verified_at is None:
-        raise PaymentValidationError("Verify your phone number before making payments.")
+    require_phone_verified_account(db, user_id)
 
     return employer
 
@@ -60,11 +56,13 @@ def initiate_payment(
     idempotency_key: str,
     provider: PaymentProvider,
 ) -> tuple[Payment, bool]:
-    """Create a pending payment and ask the provider to prompt the payer.
+    """Create a pending payment and queue its provider submission.
 
-    Returns the payment and whether it was newly created. Credits are never granted
-    here; that happens only after a verified payment confirmation. A provider failure
-    marks the payment failed so the employer can retry with a new idempotency key.
+    The payment and its outbox record are persisted in the caller's transaction.
+    No external provider request is made here. Credits are granted only after
+    a verified payment confirmation.
+
+    Returns the payment and whether it was newly created.
     """
     if purpose not in PURPOSES:
         raise PaymentValidationError("Select a valid payment purpose.")
@@ -123,9 +121,11 @@ def initiate_payment(
         raise PaymentConflictError("Job advertisement settings have not been initialized.")
 
     if purpose == INITIAL_PURPOSE:
-        amount, credits = settings.initial_package_price, settings.initial_package_credits
+        amount = settings.initial_package_price
+        credits = settings.initial_package_credits
     else:
-        amount, credits = settings.additional_credit_price, 1
+        amount = settings.additional_credit_price
+        credits = 1
 
     payment = Payment(
         employer_profile_id=employer.id,
@@ -143,30 +143,20 @@ def initiate_payment(
     db.add(payment)
     db.flush()
 
-    try:
-        result = provider.initiate_stk_push(
-            StkPushRequest(
-                amount=amount,
-                currency_code=settings.currency_code,
-                payer_phone=phone,
-                reference=str(payment.id),
-                description="MafundiPro posting credits",
-            )
-        )
-    except PaymentProviderError as exc:
-        payment.status = "failed"
-        payment.provider_metadata = {"initiation_error": str(exc)[:200]}
-        db.flush()
-        return payment, True
-
-    payment.provider_reference = result.checkout_request_id
-    payment.provider_metadata = {"merchant_request_id": result.merchant_request_id}
+    outbox_entry = PaymentInitiationOutbox(
+        payment_id=payment.id,
+        status="queued",
+    )
+    db.add(outbox_entry)
     db.flush()
+
     return payment, True
 
 
 def get_employer_payment(db: Session, user_id: UUID, payment_id: UUID) -> Payment:
-    """Retrieve a payment that belongs to the user's employer profile."""
+    """Retrieve a payment that belongs to an eligible user's employer profile."""
+    require_phone_verified_account(db, user_id)
+
     payment = db.scalar(
         select(Payment)
         .join(EmployerProfile, EmployerProfile.id == Payment.employer_profile_id)
