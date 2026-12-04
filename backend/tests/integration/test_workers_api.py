@@ -476,3 +476,80 @@ async def test_update_worker_profile_rejects_untrusted_origin(
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "UNTRUSTED_ORIGIN"
+
+
+async def test_email_verified_user_can_login_but_cannot_create_worker_profile(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    username = f"worker_email_{uuid4().hex[:12]}"
+    verified_at = datetime.now(UTC)
+
+    user = User(
+        full_name="Email Verified Worker",
+        username=username,
+        username_key=username.casefold(),
+        phone_number=f"+2547{uuid4().int % 100_000_000:08d}",
+        email=f"{username}@example.com",
+        password_hash=valid_password_hash,
+        account_status="active",
+        phone_verified_at=None,
+        email_verified_at=verified_at,
+    )
+    db_session.add(user)
+    db_session.flush()
+
+    csrf_token = await login_user(client, user.username)
+
+    account_response = await client.get("/api/v1/users/me")
+
+    assert account_response.status_code == 200
+    account_data = account_response.json()
+    assert account_data["email"] == user.email
+    assert account_data["phone_verified_at"] is None
+    assert account_data["email_verified_at"] is not None
+
+    response = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+
+    assert db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id)) is None
+
+
+async def test_existing_worker_profile_requires_phone_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    created = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert created.status_code == 201
+
+    user.phone_verified_at = None
+    user.email = f"{user.username}@example.com"
+    user.email_verified_at = datetime.now(UTC)
+    db_session.flush()
+
+    get_response = await client.get("/api/v1/workers/me")
+
+    assert get_response.status_code == 403
+    assert get_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+
+    update_response = await client.patch(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"bio": "This update must be rejected"},
+    )
+
+    assert update_response.status_code == 403
+    assert update_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"

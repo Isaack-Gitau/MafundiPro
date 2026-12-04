@@ -9,6 +9,10 @@ from app.schemas.employers import (
     EmployerProfileRead,
     EmployerProfileUpdate,
 )
+from app.services.account_eligibility import (
+    AccountEligibilityError,
+    PhoneVerificationRequiredError,
+)
 from app.services.employers import (
     EmployerProfileConflictError,
     EmployerProfileNotFoundError,
@@ -18,6 +22,22 @@ from app.services.employers import (
 )
 
 router = APIRouter()
+
+
+def _raise_account_eligibility_error(exc: AccountEligibilityError) -> None:
+    """Translate account eligibility failures into standard API errors."""
+    if isinstance(exc, PhoneVerificationRequiredError):
+        raise AppError(
+            status_code=403,
+            code="PHONE_VERIFICATION_REQUIRED",
+            message="Phone verification is required to use this feature.",
+        ) from exc
+
+    raise AppError(
+        status_code=403,
+        code="ACCOUNT_NOT_ELIGIBLE",
+        message="This account is not eligible to use this feature.",
+    ) from exc
 
 
 @router.post(
@@ -48,6 +68,9 @@ def create_me_employer_profile(
             code="EMPLOYER_PROFILE_EXISTS",
             message=str(exc),
         ) from exc
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except EmployerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(
@@ -71,6 +94,9 @@ def get_me_employer_profile(
     """Retrieve the employer profile belonging to the authenticated account."""
     try:
         profile: EmployerProfile = get_employer_profile(db, current_user.id)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except EmployerProfileNotFoundError as exc:
         raise AppError(
             status_code=404,
@@ -98,6 +124,9 @@ def update_me_employer_profile(
         profile = update_employer_profile(db, current_user.id, updates)
         db.commit()
         db.refresh(profile)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except EmployerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(

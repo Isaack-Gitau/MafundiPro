@@ -6,6 +6,10 @@ from sqlalchemy.orm import Session
 
 from app.models.employer import EmployerProfile
 from app.models.identity import User
+from app.services.account_eligibility import (
+    PhoneVerificationRequiredError,
+    require_phone_verified_account,
+)
 
 
 class EmployerProfileError(Exception):
@@ -34,8 +38,13 @@ def create_employer_profile(
         .execution_options(populate_existing=True)
     )
 
-    if user is None or user.account_status != "active" or user.phone_verified_at is None:
+    if user is None or user.account_status != "active":
         raise EmployerProfileNotFoundError("The eligible account was not found.")
+
+    if user.phone_verified_at is None:
+        raise PhoneVerificationRequiredError(
+            "Verify your phone number before creating an employer profile."
+        )
 
     existing_profile = db.scalar(
         select(EmployerProfile.id).where(EmployerProfile.user_id == user_id)
@@ -71,6 +80,7 @@ def create_employer_profile(
 
 def get_employer_profile(db: Session, user_id: UUID) -> EmployerProfile:
     """Retrieve the employer profile belonging to the authenticated account."""
+    require_phone_verified_account(db, user_id)
     profile = db.scalar(select(EmployerProfile).where(EmployerProfile.user_id == user_id))
 
     if profile is None:
@@ -85,6 +95,7 @@ def update_employer_profile(
     updates: dict[str, object],
 ) -> EmployerProfile:
     """Update only supplied fields on the authenticated user's employer profile."""
+    require_phone_verified_account(db, user_id)
     profile = db.scalar(
         select(EmployerProfile)
         .where(EmployerProfile.user_id == user_id)

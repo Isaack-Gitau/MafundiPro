@@ -567,3 +567,75 @@ async def test_employer_profiles_are_scoped_to_authenticated_user(
     assert original_profile is not None
     assert original_profile.display_name == "@Worker"
     assert original_profile.user_id == first_user.id
+
+
+async def test_email_verified_user_cannot_create_employer_profile(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    username = f"employer_email_{uuid4().hex[:12]}"
+
+    user = User(
+        full_name="Email Verified Employer",
+        username=username,
+        username_key=username.casefold(),
+        phone_number=f"+2547{uuid4().int % 100_000_000:08d}",
+        email=f"{username}@example.com",
+        password_hash=valid_password_hash,
+        account_status="active",
+        phone_verified_at=None,
+        email_verified_at=datetime.now(UTC),
+    )
+    db_session.add(user)
+    db_session.flush()
+
+    csrf_token = await login_user(client, user.username)
+
+    response = await client.post(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"employer_type": "individual"},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+
+    assert (
+        db_session.scalar(select(EmployerProfile).where(EmployerProfile.user_id == user.id)) is None
+    )
+
+
+async def test_existing_employer_profile_requires_phone_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    created = await client.post(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"employer_type": "individual"},
+    )
+    assert created.status_code == 201
+
+    user.phone_verified_at = None
+    user.email = f"{user.username}@example.com"
+    user.email_verified_at = datetime.now(UTC)
+    db_session.flush()
+
+    get_response = await client.get("/api/v1/employers/me")
+
+    assert get_response.status_code == 403
+    assert get_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+
+    update_response = await client.patch(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"display_name": "@MustBeRejected"},
+    )
+
+    assert update_response.status_code == 403
+    assert update_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"

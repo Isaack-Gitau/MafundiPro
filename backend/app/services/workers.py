@@ -7,6 +7,10 @@ from sqlalchemy.orm import Session
 from app.models.identity import User
 from app.models.taxonomy import Category, Skill, category_skills
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
+from app.services.account_eligibility import (
+    PhoneVerificationRequiredError,
+    require_phone_verified_account,
+)
 from app.services.taxonomy import (
     TaxonomyValidationError,
     get_category_or_raise,
@@ -37,8 +41,13 @@ def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
         .execution_options(populate_existing=True)
     )
 
-    if user is None or user.account_status != "active" or user.phone_verified_at is None:
+    if user is None or user.account_status != "active":
         raise WorkerProfileNotFoundError("The eligible account was not found.")
+
+    if user.phone_verified_at is None:
+        raise PhoneVerificationRequiredError(
+            "Verify your phone number before creating a worker profile."
+        )
 
     existing_profile = db.scalar(select(WorkerProfile.id).where(WorkerProfile.user_id == user_id))
 
@@ -69,6 +78,7 @@ def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
 
 def get_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
     """Retrieve the worker profile belonging to the authenticated account."""
+    require_phone_verified_account(db, user_id)
     profile = db.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user_id))
 
     if profile is None:
@@ -200,6 +210,7 @@ def replace_worker_professions(
     category_ids: list[UUID],
 ) -> dict[str, list]:
     """Atomically replace main professions while retaining skills for retained professions."""
+    require_phone_verified_account(db, user_id)
     lock_taxonomy_mutations(db)
     if len(category_ids) > 3:
         raise TaxonomyValidationError("A worker can select no more than three main professions.")
@@ -249,6 +260,7 @@ def replace_worker_skills(
     selections: list[dict[str, UUID]],
 ) -> dict[str, list]:
     """Atomically replace selected skills for one existing main profession."""
+    require_phone_verified_account(db, user_id)
     lock_taxonomy_mutations(db)
     profile = _get_locked_worker_profile(db, user_id)
 

@@ -14,6 +14,10 @@ from app.schemas.workers import (
     WorkerProfileUpdate,
     WorkerSkillSelectionsInput,
 )
+from app.services.account_eligibility import (
+    AccountEligibilityError,
+    PhoneVerificationRequiredError,
+)
 from app.services.taxonomy import TaxonomyNotFoundError, TaxonomyValidationError
 from app.services.workers import (
     WorkerProfileConflictError,
@@ -27,6 +31,22 @@ from app.services.workers import (
 )
 
 router = APIRouter()
+
+
+def _raise_account_eligibility_error(exc: AccountEligibilityError) -> None:
+    """Translate account eligibility failures into standard API errors."""
+    if isinstance(exc, PhoneVerificationRequiredError):
+        raise AppError(
+            status_code=403,
+            code="PHONE_VERIFICATION_REQUIRED",
+            message="Phone verification is required to use this feature.",
+        ) from exc
+
+    raise AppError(
+        status_code=403,
+        code="ACCOUNT_NOT_ELIGIBLE",
+        message="This account is not eligible to use this feature.",
+    ) from exc
 
 
 def _raise_taxonomy_error(exc: TaxonomyNotFoundError | TaxonomyValidationError) -> None:
@@ -76,6 +96,9 @@ def create_me_worker_profile(
             code="WORKER_PROFILE_EXISTS",
             message=str(exc),
         ) from exc
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(
@@ -99,6 +122,9 @@ def get_me_worker_profile(
     """Retrieve the worker profile belonging to the authenticated account."""
     try:
         profile: WorkerProfile = get_worker_profile(db, current_user.id)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         raise AppError(
             status_code=404,
@@ -126,6 +152,9 @@ def update_me_worker_profile(
         profile = update_worker_profile(db, current_user.id, updates)
         db.commit()
         db.refresh(profile)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(
@@ -149,6 +178,9 @@ def get_me_worker_professions(
     """Retrieve the authenticated worker's selected professions and skills."""
     try:
         selections = get_worker_profession_selections(db, current_user.id)
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         raise AppError(
             status_code=404,
@@ -177,6 +209,9 @@ def replace_me_worker_professions(
             payload.category_ids,
         )
         db.commit()
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(
@@ -219,6 +254,9 @@ def replace_me_worker_skills(
             selections_input,
         )
         db.commit()
+    except AccountEligibilityError as exc:
+        db.rollback()
+        _raise_account_eligibility_error(exc)
     except WorkerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(
