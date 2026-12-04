@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,11 @@ from app.core.security import hash_password
 from app.main import app
 from app.models.identity import User
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
+from app.models.worker_subscription import (
+    WorkerSubscription,
+    WorkerSubscriptionPayment,
+    WorkerSubscriptionPeriod,
+)
 from app.services.taxonomy import associate_skill, create_category, create_skill
 
 pytestmark = pytest.mark.asyncio
@@ -89,6 +95,48 @@ def valid_password_hash() -> str:
     return hash_password("Correct-Horse-Battery-2026!")
 
 
+def grant_worker_subscription(db: Session, user: User) -> None:
+    """Grant a valid subscription period to an integration-test account."""
+    now = datetime.now(UTC)
+    starts_at = now
+    ends_at = now + timedelta(days=30)
+
+    subscription = WorkerSubscription(
+        user_id=user.id,
+        paid_through_at=ends_at,
+    )
+    db.add(subscription)
+    db.flush()
+
+    payment = WorkerSubscriptionPayment(
+        user_id=user.id,
+        provider="test",
+        provider_environment="sandbox",
+        idempotency_key=f"test-worker-sub-{uuid4().hex}",
+        amount=Decimal("50.00"),
+        currency_code="KES",
+        subscription_duration_days=30,
+        grace_period_days=2,
+        status="succeeded",
+        payer_phone=user.phone_number,
+        verified_at=now,
+    )
+    db.add(payment)
+    db.flush()
+
+    period = WorkerSubscriptionPeriod(
+        subscription_id=subscription.id,
+        user_id=user.id,
+        payment_id=payment.id,
+        starts_at=starts_at,
+        ends_at=ends_at,
+        grace_period_days=2,
+        granted_at=now,
+    )
+    db.add(period)
+    db.flush()
+
+
 def create_user(db: Session, password_hash: str) -> User:
     """Create an active, phone-verified test account."""
     username = f"selection_{uuid4().hex[:12]}"
@@ -105,6 +153,7 @@ def create_user(db: Session, password_hash: str) -> User:
 
     db.add(user)
     db.flush()
+    grant_worker_subscription(db, user)
 
     return user
 

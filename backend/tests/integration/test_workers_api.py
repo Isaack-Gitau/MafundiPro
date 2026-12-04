@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator, Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from uuid import uuid4
 
 import pytest
@@ -14,6 +15,12 @@ from app.core.security import hash_password
 from app.main import app
 from app.models.identity import User
 from app.models.worker import WorkerProfile
+from app.models.worker_subscription import (
+    WorkerSubscription,
+    WorkerSubscriptionPayment,
+    WorkerSubscriptionPeriod,
+)
+from app.services.workers import _has_active_worker_subscription
 
 pytestmark = pytest.mark.asyncio
 
@@ -88,7 +95,61 @@ def valid_password_hash() -> str:
     return hash_password("Correct-Horse-Battery-2026!")
 
 
-def create_user(db: Session, password_hash: str) -> User:
+def grant_worker_subscription(
+    db: Session,
+    user: User,
+    *,
+    ends_at: datetime | None = None,
+) -> None:
+    """Grant a subscription period with immutable test dates."""
+    now = datetime.now(UTC)
+    period_end = ends_at or (now + timedelta(days=30))
+    starts_at = period_end - timedelta(days=30)
+
+    subscription = WorkerSubscription(
+        user_id=user.id,
+        paid_through_at=period_end,
+        created_at=starts_at,
+    )
+    db.add(subscription)
+    db.flush()
+
+    payment = WorkerSubscriptionPayment(
+        user_id=user.id,
+        provider="test",
+        provider_environment="sandbox",
+        idempotency_key=f"test-worker-sub-{uuid4().hex}",
+        amount=Decimal("50.00"),
+        currency_code="KES",
+        subscription_duration_days=30,
+        grace_period_days=2,
+        status="succeeded",
+        payer_phone=user.phone_number,
+        verified_at=starts_at,
+    )
+    db.add(payment)
+    db.flush()
+
+    period = WorkerSubscriptionPeriod(
+        subscription_id=subscription.id,
+        user_id=user.id,
+        payment_id=payment.id,
+        starts_at=starts_at,
+        ends_at=period_end,
+        grace_period_days=2,
+        granted_at=starts_at,
+    )
+    db.add(period)
+    db.flush()
+
+
+def create_user(
+    db: Session,
+    password_hash: str,
+    *,
+    with_subscription: bool = True,
+    subscription_ends_at: datetime | None = None,
+) -> User:
     """Create an active, phone-verified test account."""
     username = f"worker_{uuid4().hex[:12]}"
 
@@ -104,6 +165,13 @@ def create_user(db: Session, password_hash: str) -> User:
 
     db.add(user)
     db.flush()
+
+    if with_subscription:
+        grant_worker_subscription(
+            db,
+            user,
+            ends_at=subscription_ends_at,
+        )
 
     return user
 
@@ -553,3 +621,134 @@ async def test_existing_worker_profile_requires_phone_verification(
 
     assert update_response.status_code == 403
     assert update_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+
+
+
+async def test_create_worker_profile_requires_active_subscription(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(
+        db_session,
+        valid_password_hash,
+        with_subscription=False,
+    )
+    csrf_token = await login_user(client, user.username)
+
+    response = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "WORKER_SUBSCRIPTION_REQUIRED"
+    assert (
+        db_session.scalar(
+            select(WorkerProfile).where(WorkerProfile.user_id == user.id)
+        )
+        is None
+    )
+
+
+async def test_create_worker_profile_allows_subscription_grace_period(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(
+        db_session,
+        valid_password_hash,
+        subscription_ends_at=datetime.now(UTC) - timedelta(days=1),
+    )
+
+    csrf_token = await login_user(client, user.username)
+
+    response = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+    assert response.status_code == 201
+
+
+async def test_create_worker_profile_rejects_expired_subscription(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    user = create_user(
+        db_session,
+        valid_password_hash,
+        subscription_ends_at=datetime.now(UTC) - timedelta(days=3),
+    )
+
+    csrf_token = await login_user(client, user.username)
+
+    response = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "WORKER_SUBSCRIPTION_REQUIRED"
+    assert (
+        db_session.scalar(
+            select(WorkerProfile).where(WorkerProfile.user_id == user.id)
+        )
+        is None
+    )
+
+
+async def test_existing_worker_profile_remains_accessible_after_subscription_expiry(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+
+    csrf_token = await login_user(client, user.username)
+
+    created = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert created.status_code == 201
+
+    period = db_session.scalar(
+        select(WorkerSubscriptionPeriod).where(
+            WorkerSubscriptionPeriod.user_id == user.id
+        )
+    )
+    assert period is not None
+
+    expiry_boundary = period.ends_at + timedelta(
+        days=period.grace_period_days
+    )
+
+    class ExpiredSubscriptionClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return expiry_boundary
+
+    monkeypatch.setattr(
+        "app.services.workers.datetime",
+        ExpiredSubscriptionClock,
+    )
+
+    assert not _has_active_worker_subscription(db_session, user.id)
+
+    get_response = await client.get("/api/v1/workers/me")
+    assert get_response.status_code == 200
+
+    update_response = await client.patch(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"bio": "Profile remains manageable after expiry"},
+    )
+
+    assert update_response.status_code == 200
+    assert update_response.json()["bio"] == (
+        "Profile remains manageable after expiry"
+    )

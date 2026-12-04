@@ -22,6 +22,7 @@ from app.services.taxonomy import TaxonomyNotFoundError, TaxonomyValidationError
 from app.services.workers import (
     WorkerProfileConflictError,
     WorkerProfileNotFoundError,
+    WorkerSubscriptionRequiredError,
     create_worker_profile,
     get_worker_profession_selections,
     get_worker_profile,
@@ -99,6 +100,16 @@ def create_me_worker_profile(
     except AccountEligibilityError as exc:
         db.rollback()
         _raise_account_eligibility_error(exc)
+    except WorkerSubscriptionRequiredError as exc:
+        db.rollback()
+        raise AppError(
+            status_code=403,
+            code="WORKER_SUBSCRIPTION_REQUIRED",
+            message=(
+                "An active worker subscription is required. Subscribe or renew "
+                "before creating your worker profile."
+            ),
+        ) from exc
     except WorkerProfileNotFoundError as exc:
         db.rollback()
         raise AppError(

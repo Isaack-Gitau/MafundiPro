@@ -1,3 +1,4 @@
+from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import select
@@ -7,6 +8,7 @@ from sqlalchemy.orm import Session
 from app.models.identity import User
 from app.models.taxonomy import Category, Skill, category_skills
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
+from app.models.worker_subscription import WorkerSubscriptionPeriod
 from app.services.account_eligibility import (
     PhoneVerificationRequiredError,
     require_phone_verified_account,
@@ -32,6 +34,31 @@ class WorkerProfileConflictError(WorkerProfileError):
     """Raised when a worker profile already exists or cannot be created."""
 
 
+class WorkerSubscriptionRequiredError(WorkerProfileError):
+    """Raised when an account has no currently valid worker subscription."""
+
+
+def _has_active_worker_subscription(
+    db: Session,
+    user_id: UUID,
+    now: datetime | None = None,
+) -> bool:
+    """Check granted subscription periods, including their immutable grace."""
+    current_time = now or datetime.now(UTC)
+    periods = db.scalars(
+        select(WorkerSubscriptionPeriod).where(
+            WorkerSubscriptionPeriod.user_id == user_id,
+            WorkerSubscriptionPeriod.starts_at <= current_time,
+        )
+    ).all()
+
+    return any(
+        current_time
+        < period.ends_at + timedelta(days=period.grace_period_days)
+        for period in periods
+    )
+
+
 def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
     """Create one worker profile for an eligible authenticated account."""
     user = db.scalar(
@@ -53,6 +80,11 @@ def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
 
     if existing_profile is not None:
         raise WorkerProfileConflictError("A worker profile already exists.")
+
+    if not _has_active_worker_subscription(db, user_id):
+        raise WorkerSubscriptionRequiredError(
+            "An active worker subscription is required to create a worker profile."
+        )
 
     profile = WorkerProfile(
         user_id=user.id,
