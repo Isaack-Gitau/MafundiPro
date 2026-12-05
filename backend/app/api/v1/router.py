@@ -17,6 +17,7 @@ from app.api.v1.public_job_advertisements import (
 )
 from app.api.v1.public_locations import router as public_locations_router
 from app.api.v1.public_taxonomy import router as public_taxonomy_router
+from app.api.v1.public_workers import router as public_workers_router
 from app.api.v1.users import router as users_router
 from app.api.v1.workers import router as workers_router
 
@@ -97,6 +98,12 @@ router.include_router(
     public_job_advertisements_router,
     prefix="/public",
     tags=["Public Job Advertisements"],
+)
+
+router.include_router(
+    public_workers_router,
+    prefix="/public",
+    tags=["Public Workers"],
 )
 
 router.include_router(
