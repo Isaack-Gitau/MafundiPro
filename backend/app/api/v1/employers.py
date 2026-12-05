@@ -11,7 +11,7 @@ from app.schemas.employers import (
 )
 from app.services.account_eligibility import (
     AccountEligibilityError,
-    PhoneVerificationRequiredError,
+    VerificationRequiredError,
 )
 from app.services.employers import (
     EmployerProfileConflictError,
@@ -26,11 +26,11 @@ router = APIRouter()
 
 def _raise_account_eligibility_error(exc: AccountEligibilityError) -> None:
     """Translate account eligibility failures into standard API errors."""
-    if isinstance(exc, PhoneVerificationRequiredError):
+    if isinstance(exc, VerificationRequiredError):
         raise AppError(
             status_code=403,
-            code="PHONE_VERIFICATION_REQUIRED",
-            message="Phone verification is required to use this feature.",
+            code="VERIFICATION_REQUIRED",
+            message="Verify your phone number or email address to use this feature.",
         ) from exc
 
     raise AppError(

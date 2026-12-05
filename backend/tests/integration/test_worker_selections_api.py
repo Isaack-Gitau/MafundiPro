@@ -878,7 +878,7 @@ async def test_skill_replacement_requires_csrf_token(
     assert response.status_code == 403
 
 
-async def test_worker_profession_and_skill_operations_require_phone_verification(
+async def test_worker_profession_and_skill_operations_allow_email_verification(
     client: AsyncClient,
     db_session: Session,
     valid_password_hash: str,
@@ -905,17 +905,7 @@ async def test_worker_profession_and_skill_operations_require_phone_verification
 
     get_response = await client.get("/api/v1/workers/me/professions")
 
-    assert get_response.status_code == 403
-    assert get_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
-
-    replace_response = await client.put(
-        "/api/v1/workers/me/professions",
-        headers={"X-CSRF-Token": csrf_token},
-        json={"category_ids": []},
-    )
-
-    assert replace_response.status_code == 403
-    assert replace_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert get_response.status_code == 200
 
     skills_response = await client.put(
         f"/api/v1/workers/me/professions/{construction.id}/skills",
@@ -923,5 +913,12 @@ async def test_worker_profession_and_skill_operations_require_phone_verification
         json={"skills": []},
     )
 
-    assert skills_response.status_code == 403
-    assert skills_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert skills_response.status_code == 200
+
+    replace_response = await client.put(
+        "/api/v1/workers/me/professions",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"category_ids": []},
+    )
+
+    assert replace_response.status_code == 200

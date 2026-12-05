@@ -569,7 +569,7 @@ async def test_employer_profiles_are_scoped_to_authenticated_user(
     assert original_profile.user_id == first_user.id
 
 
-async def test_email_verified_user_cannot_create_employer_profile(
+async def test_email_verified_user_can_create_employer_profile(
     client: AsyncClient,
     db_session: Session,
     valid_password_hash: str,
@@ -598,15 +598,15 @@ async def test_email_verified_user_cannot_create_employer_profile(
         json={"employer_type": "individual"},
     )
 
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert response.status_code == 201
 
-    assert (
-        db_session.scalar(select(EmployerProfile).where(EmployerProfile.user_id == user.id)) is None
+    profile = db_session.scalar(
+        select(EmployerProfile).where(EmployerProfile.user_id == user.id)
     )
+    assert profile is not None
 
 
-async def test_existing_employer_profile_requires_phone_verification(
+async def test_existing_employer_profile_remains_accessible_with_email_verification(
     client: AsyncClient,
     db_session: Session,
     valid_password_hash: str,
@@ -628,8 +628,94 @@ async def test_existing_employer_profile_requires_phone_verification(
 
     get_response = await client.get("/api/v1/employers/me")
 
-    assert get_response.status_code == 403
-    assert get_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert get_response.status_code == 200
+
+    update_response = await client.patch(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"display_name": "@EmailVerified"},
+    )
+
+    assert update_response.status_code == 200
+    assert update_response.json()["display_name"] == "@EmailVerified"
+
+
+async def test_employer_profile_creation_requires_phone_or_email_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    import pytest
+
+    from app.services.account_eligibility import (
+        AccountNotEligibleError,
+        VerificationRequiredError,
+        require_verified_account,
+    )
+    from app.services.employers import create_employer_profile
+
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    user.phone_verified_at = None
+    user.email_verified_at = None
+    db_session.flush()
+
+    response = await client.post(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"employer_type": "individual"},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "INVALID_SESSION"
+    assert db_session.scalar(
+        select(EmployerProfile).where(EmployerProfile.user_id == user.id)
+    ) is None
+
+    with pytest.raises(VerificationRequiredError):
+        create_employer_profile(db_session, user.id, "individual")
+
+    with pytest.raises(VerificationRequiredError):
+        require_verified_account(db_session, user.id)
+
+    user.phone_verified_at = datetime.now(UTC)
+    user.account_status = "suspended"
+    db_session.flush()
+
+    with pytest.raises(AccountNotEligibleError):
+        require_verified_account(db_session, user.id)
+
+
+
+async def test_existing_employer_profile_requires_phone_or_email_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    import pytest
+
+    from app.services.account_eligibility import VerificationRequiredError
+    from app.services.employers import get_employer_profile
+
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    created = await client.post(
+        "/api/v1/employers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"employer_type": "individual"},
+    )
+    assert created.status_code == 201
+
+    user.phone_verified_at = None
+    user.email_verified_at = None
+    db_session.flush()
+
+    get_response = await client.get("/api/v1/employers/me")
+
+    assert get_response.status_code == 401
+    assert get_response.json()["error"]["code"] == "INVALID_SESSION"
 
     update_response = await client.patch(
         "/api/v1/employers/me",
@@ -637,5 +723,8 @@ async def test_existing_employer_profile_requires_phone_verification(
         json={"display_name": "@MustBeRejected"},
     )
 
-    assert update_response.status_code == 403
-    assert update_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert update_response.status_code == 401
+    assert update_response.json()["error"]["code"] == "INVALID_SESSION"
+
+    with pytest.raises(VerificationRequiredError):
+        get_employer_profile(db_session, user.id)

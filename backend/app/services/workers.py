@@ -10,8 +10,8 @@ from app.models.taxonomy import Category, Skill, category_skills
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
 from app.models.worker_subscription import WorkerSubscriptionPeriod
 from app.services.account_eligibility import (
-    PhoneVerificationRequiredError,
-    require_phone_verified_account,
+    VerificationRequiredError,
+    require_verified_account,
 )
 from app.services.taxonomy import (
     TaxonomyValidationError,
@@ -71,9 +71,9 @@ def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
     if user is None or user.account_status != "active":
         raise WorkerProfileNotFoundError("The eligible account was not found.")
 
-    if user.phone_verified_at is None:
-        raise PhoneVerificationRequiredError(
-            "Verify your phone number before creating a worker profile."
+    if user.phone_verified_at is None and user.email_verified_at is None:
+        raise VerificationRequiredError(
+            "Verify your phone number or email address before creating a worker profile."
         )
 
     existing_profile = db.scalar(select(WorkerProfile.id).where(WorkerProfile.user_id == user_id))
@@ -110,7 +110,7 @@ def create_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
 
 def get_worker_profile(db: Session, user_id: UUID) -> WorkerProfile:
     """Retrieve the worker profile belonging to the authenticated account."""
-    require_phone_verified_account(db, user_id)
+    require_verified_account(db, user_id)
     profile = db.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user_id))
 
     if profile is None:
@@ -242,7 +242,7 @@ def replace_worker_professions(
     category_ids: list[UUID],
 ) -> dict[str, list]:
     """Atomically replace main professions while retaining skills for retained professions."""
-    require_phone_verified_account(db, user_id)
+    require_verified_account(db, user_id)
     lock_taxonomy_mutations(db)
     if len(category_ids) > 3:
         raise TaxonomyValidationError("A worker can select no more than three main professions.")
@@ -292,7 +292,7 @@ def replace_worker_skills(
     selections: list[dict[str, UUID]],
 ) -> dict[str, list]:
     """Atomically replace selected skills for one existing main profession."""
-    require_phone_verified_account(db, user_id)
+    require_verified_account(db, user_id)
     lock_taxonomy_mutations(db)
     profile = _get_locked_worker_profile(db, user_id)
 

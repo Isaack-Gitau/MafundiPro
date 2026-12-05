@@ -546,7 +546,7 @@ async def test_update_worker_profile_rejects_untrusted_origin(
     assert response.json()["error"]["code"] == "UNTRUSTED_ORIGIN"
 
 
-async def test_email_verified_user_can_login_but_cannot_create_worker_profile(
+async def test_email_verified_user_can_create_worker_profile(
     client: AsyncClient,
     db_session: Session,
     valid_password_hash: str,
@@ -567,6 +567,7 @@ async def test_email_verified_user_can_login_but_cannot_create_worker_profile(
     )
     db_session.add(user)
     db_session.flush()
+    grant_worker_subscription(db_session, user)
 
     csrf_token = await login_user(client, user.username)
 
@@ -583,13 +584,16 @@ async def test_email_verified_user_can_login_but_cannot_create_worker_profile(
         headers={"X-CSRF-Token": csrf_token},
     )
 
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert response.status_code == 201
+    assert response.json()["id"] is not None
 
-    assert db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id)) is None
+    profile = db_session.scalar(
+        select(WorkerProfile).where(WorkerProfile.user_id == user.id)
+    )
+    assert profile is not None
 
 
-async def test_existing_worker_profile_requires_phone_verification(
+async def test_existing_worker_profile_remains_accessible_with_email_verification(
     client: AsyncClient,
     db_session: Session,
     valid_password_hash: str,
@@ -610,17 +614,16 @@ async def test_existing_worker_profile_requires_phone_verification(
 
     get_response = await client.get("/api/v1/workers/me")
 
-    assert get_response.status_code == 403
-    assert get_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert get_response.status_code == 200
 
     update_response = await client.patch(
         "/api/v1/workers/me",
         headers={"X-CSRF-Token": csrf_token},
-        json={"bio": "This update must be rejected"},
+        json={"bio": "Email verification is sufficient"},
     )
 
-    assert update_response.status_code == 403
-    assert update_response.json()["error"]["code"] == "PHONE_VERIFICATION_REQUIRED"
+    assert update_response.status_code == 200
+    assert update_response.json()["bio"] == "Email verification is sufficient"
 
 
 
@@ -752,3 +755,91 @@ async def test_existing_worker_profile_remains_accessible_after_subscription_exp
     assert update_response.json()["bio"] == (
         "Profile remains manageable after expiry"
     )
+
+
+async def test_worker_profile_creation_requires_phone_or_email_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    import pytest
+
+    from app.services.account_eligibility import (
+        AccountNotEligibleError,
+        VerificationRequiredError,
+        require_verified_account,
+    )
+    from app.services.workers import create_worker_profile
+
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    user.phone_verified_at = None
+    user.email_verified_at = None
+    db_session.flush()
+
+    response = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "INVALID_SESSION"
+    assert db_session.scalar(
+        select(WorkerProfile).where(WorkerProfile.user_id == user.id)
+    ) is None
+
+    with pytest.raises(VerificationRequiredError):
+        create_worker_profile(db_session, user.id)
+
+    with pytest.raises(VerificationRequiredError):
+        require_verified_account(db_session, user.id)
+
+    user.phone_verified_at = datetime.now(UTC)
+    user.account_status = "suspended"
+    db_session.flush()
+
+    with pytest.raises(AccountNotEligibleError):
+        require_verified_account(db_session, user.id)
+
+
+
+async def test_existing_worker_profile_requires_phone_or_email_verification(
+    client: AsyncClient,
+    db_session: Session,
+    valid_password_hash: str,
+) -> None:
+    import pytest
+
+    from app.services.account_eligibility import VerificationRequiredError
+    from app.services.workers import get_worker_profile
+
+    user = create_user(db_session, valid_password_hash)
+    csrf_token = await login_user(client, user.username)
+
+    created = await client.post(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+    )
+    assert created.status_code == 201
+
+    user.phone_verified_at = None
+    user.email_verified_at = None
+    db_session.flush()
+
+    get_response = await client.get("/api/v1/workers/me")
+
+    assert get_response.status_code == 401
+    assert get_response.json()["error"]["code"] == "INVALID_SESSION"
+
+    update_response = await client.patch(
+        "/api/v1/workers/me",
+        headers={"X-CSRF-Token": csrf_token},
+        json={"bio": "This update must be rejected"},
+    )
+
+    assert update_response.status_code == 401
+    assert update_response.json()["error"]["code"] == "INVALID_SESSION"
+
+    with pytest.raises(VerificationRequiredError):
+        get_worker_profile(db_session, user.id)
