@@ -1,4 +1,4 @@
-﻿from datetime import UTC, datetime
+from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
@@ -9,6 +9,7 @@ from app.models.identity import User
 from app.models.taxonomy import Category, Skill
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
 from app.models.worker_subscription import WorkerSubscriptionPeriod
+from app.models.worker_subscription_refund import WorkerSubscriptionRefund
 from app.schemas.public_workers import (
     PublicWorkerPage,
     PublicWorkerProfessionRead,
@@ -40,6 +41,12 @@ def _public_visibility_conditions(now: datetime):
                 )
             )
             > now,
+            ~exists(
+                select(WorkerSubscriptionRefund.id).where(
+                    WorkerSubscriptionRefund.period_id == WorkerSubscriptionPeriod.id,
+                    WorkerSubscriptionRefund.status.in_(("pending", "paid_out")),
+                )
+            ),
         )
     )
 

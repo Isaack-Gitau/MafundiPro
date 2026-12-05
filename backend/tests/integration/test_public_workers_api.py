@@ -1,4 +1,4 @@
-﻿from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Generator
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.dependencies.database import get_db
@@ -19,6 +19,7 @@ from app.models.worker_subscription import (
     WorkerSubscriptionPayment,
     WorkerSubscriptionPeriod,
 )
+from app.models.worker_subscription_refund import WorkerSubscriptionRefund
 from app.services.taxonomy import (
     associate_skill,
     create_category,
@@ -326,9 +327,7 @@ async def test_public_worker_detail_returns_safe_profile_data(
     assert data["id"] == str(profile.id)
     assert data["display_name"] == "Licensed Electrician"
     assert data["bio"] == "Experienced electrical technician."
-    assert data["service_description"] == (
-        "Residential wiring and electrical repairs."
-    )
+    assert data["service_description"] == ("Residential wiring and electrical repairs.")
     assert data["experience_years"] == 12
     assert data["availability"] == "available"
 
@@ -367,10 +366,7 @@ async def test_public_worker_remains_visible_during_subscription_grace_period(
     )
 
     assert list_response.status_code == 200
-    assert any(
-        item["id"] == str(profile.id)
-        for item in list_response.json()["items"]
-    )
+    assert any(item["id"] == str(profile.id) for item in list_response.json()["items"])
     assert detail_response.status_code == 200
     assert detail_response.json()["id"] == str(profile.id)
 
@@ -813,3 +809,80 @@ async def test_invalid_public_worker_uuid_returns_422(
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("refund_status", "refund_details", "expected_visibility"),
+    [
+        pytest.param("pending", {}, False, id="pending-refund"),
+        pytest.param(
+            "paid_out",
+            {
+                "payout_reference": "MANUAL-PAYOUT-TEST",
+                "paid_out_at": datetime.now(UTC),
+                "paid_out_by_user_id": "USE_USER_ID",
+            },
+            False,
+            id="paid-out-refund",
+        ),
+        pytest.param(
+            "cancelled",
+            {
+                "cancellation_reason": "Payout was not completed.",
+                "cancelled_at": datetime.now(UTC),
+                "cancelled_by_user_id": "USE_USER_ID",
+            },
+            True,
+            id="cancelled-refund",
+        ),
+    ],
+)
+async def test_public_worker_visibility_respects_refund_status(
+    client: AsyncClient,
+    db_session: Session,
+    refund_status: str,
+    refund_details: dict,
+    expected_visibility: bool,
+) -> None:
+    user, profile, _, _ = create_public_worker(db_session)
+
+    period = db_session.scalar(
+        select(WorkerSubscriptionPeriod).where(WorkerSubscriptionPeriod.user_id == user.id)
+    )
+    assert period is not None
+
+    payment = db_session.get(WorkerSubscriptionPayment, period.payment_id)
+    assert payment is not None
+
+    resolved_details = {
+        key: user.id if value == "USE_USER_ID" else value for key, value in refund_details.items()
+    }
+
+    db_session.add(
+        WorkerSubscriptionRefund(
+            period_id=period.id,
+            payment_id=payment.id,
+            user_id=user.id,
+            amount=payment.amount,
+            currency_code=payment.currency_code,
+            reason="Public worker refund visibility regression test.",
+            status=refund_status,
+            initiated_by_user_id=user.id,
+            **resolved_details,
+        )
+    )
+    db_session.flush()
+
+    list_response = await client.get("/api/v1/public/workers")
+    detail_response = await client.get(f"/api/v1/public/workers/{profile.id}")
+
+    assert list_response.status_code == 200
+
+    listed = any(item["id"] == str(profile.id) for item in list_response.json()["items"])
+    assert listed is expected_visibility
+
+    if expected_visibility:
+        assert detail_response.status_code == 200
+        assert detail_response.json()["id"] == str(profile.id)
+    else:
+        assert detail_response.status_code == 404

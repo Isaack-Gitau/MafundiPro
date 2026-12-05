@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import exists, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -9,6 +9,7 @@ from app.models.identity import User
 from app.models.taxonomy import Category, Skill, category_skills
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
 from app.models.worker_subscription import WorkerSubscriptionPeriod
+from app.models.worker_subscription_refund import WorkerSubscriptionRefund
 from app.services.account_eligibility import (
     VerificationRequiredError,
     require_verified_account,
@@ -49,12 +50,17 @@ def _has_active_worker_subscription(
         select(WorkerSubscriptionPeriod).where(
             WorkerSubscriptionPeriod.user_id == user_id,
             WorkerSubscriptionPeriod.starts_at <= current_time,
+            ~exists(
+                select(WorkerSubscriptionRefund.id).where(
+                    WorkerSubscriptionRefund.period_id == WorkerSubscriptionPeriod.id,
+                    WorkerSubscriptionRefund.status.in_(("pending", "paid_out")),
+                )
+            ),
         )
     ).all()
 
     return any(
-        current_time
-        < period.ends_at + timedelta(days=period.grace_period_days)
+        current_time < period.ends_at + timedelta(days=period.grace_period_days)
         for period in periods
     )
 

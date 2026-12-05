@@ -20,6 +20,7 @@ from app.models.worker_subscription import (
     WorkerSubscriptionPayment,
     WorkerSubscriptionPeriod,
 )
+from app.models.worker_subscription_refund import WorkerSubscriptionRefund
 from app.services.workers import _has_active_worker_subscription
 
 pytestmark = pytest.mark.asyncio
@@ -587,9 +588,7 @@ async def test_email_verified_user_can_create_worker_profile(
     assert response.status_code == 201
     assert response.json()["id"] is not None
 
-    profile = db_session.scalar(
-        select(WorkerProfile).where(WorkerProfile.user_id == user.id)
-    )
+    profile = db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id))
     assert profile is not None
 
 
@@ -626,7 +625,6 @@ async def test_existing_worker_profile_remains_accessible_with_email_verificatio
     assert update_response.json()["bio"] == "Email verification is sufficient"
 
 
-
 async def test_create_worker_profile_requires_active_subscription(
     client: AsyncClient,
     db_session: Session,
@@ -646,12 +644,7 @@ async def test_create_worker_profile_requires_active_subscription(
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "WORKER_SUBSCRIPTION_REQUIRED"
-    assert (
-        db_session.scalar(
-            select(WorkerProfile).where(WorkerProfile.user_id == user.id)
-        )
-        is None
-    )
+    assert db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id)) is None
 
 
 async def test_create_worker_profile_allows_subscription_grace_period(
@@ -695,12 +688,7 @@ async def test_create_worker_profile_rejects_expired_subscription(
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "WORKER_SUBSCRIPTION_REQUIRED"
-    assert (
-        db_session.scalar(
-            select(WorkerProfile).where(WorkerProfile.user_id == user.id)
-        )
-        is None
-    )
+    assert db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id)) is None
 
 
 async def test_existing_worker_profile_remains_accessible_after_subscription_expiry(
@@ -720,15 +708,11 @@ async def test_existing_worker_profile_remains_accessible_after_subscription_exp
     assert created.status_code == 201
 
     period = db_session.scalar(
-        select(WorkerSubscriptionPeriod).where(
-            WorkerSubscriptionPeriod.user_id == user.id
-        )
+        select(WorkerSubscriptionPeriod).where(WorkerSubscriptionPeriod.user_id == user.id)
     )
     assert period is not None
 
-    expiry_boundary = period.ends_at + timedelta(
-        days=period.grace_period_days
-    )
+    expiry_boundary = period.ends_at + timedelta(days=period.grace_period_days)
 
     class ExpiredSubscriptionClock(datetime):
         @classmethod
@@ -752,9 +736,7 @@ async def test_existing_worker_profile_remains_accessible_after_subscription_exp
     )
 
     assert update_response.status_code == 200
-    assert update_response.json()["bio"] == (
-        "Profile remains manageable after expiry"
-    )
+    assert update_response.json()["bio"] == ("Profile remains manageable after expiry")
 
 
 async def test_worker_profile_creation_requires_phone_or_email_verification(
@@ -785,9 +767,7 @@ async def test_worker_profile_creation_requires_phone_or_email_verification(
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "INVALID_SESSION"
-    assert db_session.scalar(
-        select(WorkerProfile).where(WorkerProfile.user_id == user.id)
-    ) is None
+    assert db_session.scalar(select(WorkerProfile).where(WorkerProfile.user_id == user.id)) is None
 
     with pytest.raises(VerificationRequiredError):
         create_worker_profile(db_session, user.id)
@@ -801,7 +781,6 @@ async def test_worker_profile_creation_requires_phone_or_email_verification(
 
     with pytest.raises(AccountNotEligibleError):
         require_verified_account(db_session, user.id)
-
 
 
 async def test_existing_worker_profile_requires_phone_or_email_verification(
@@ -843,3 +822,68 @@ async def test_existing_worker_profile_requires_phone_or_email_verification(
 
     with pytest.raises(VerificationRequiredError):
         get_worker_profile(db_session, user.id)
+
+
+@pytest.mark.parametrize(
+    ("refund_status", "refund_details", "expected_active"),
+    [
+        pytest.param("pending", {}, False, id="pending-refund"),
+        pytest.param(
+            "paid_out",
+            {
+                "payout_reference": "MANUAL-PAYOUT-TEST",
+                "paid_out_at": datetime.now(UTC),
+                "paid_out_by_user_id": "USE_USER_ID",
+            },
+            False,
+            id="paid-out-refund",
+        ),
+        pytest.param(
+            "cancelled",
+            {
+                "cancellation_reason": "Payout was not completed.",
+                "cancelled_at": datetime.now(UTC),
+                "cancelled_by_user_id": "USE_USER_ID",
+            },
+            True,
+            id="cancelled-refund",
+        ),
+    ],
+)
+async def test_worker_subscription_entitlement_respects_refund_status(
+    db_session: Session,
+    valid_password_hash: str,
+    refund_status: str,
+    refund_details: dict,
+    expected_active: bool,
+) -> None:
+    user = create_user(db_session, valid_password_hash)
+
+    period = db_session.scalar(
+        select(WorkerSubscriptionPeriod).where(WorkerSubscriptionPeriod.user_id == user.id)
+    )
+    assert period is not None
+
+    payment = db_session.get(WorkerSubscriptionPayment, period.payment_id)
+    assert payment is not None
+
+    resolved_details = {
+        key: user.id if value == "USE_USER_ID" else value for key, value in refund_details.items()
+    }
+
+    db_session.add(
+        WorkerSubscriptionRefund(
+            period_id=period.id,
+            payment_id=payment.id,
+            user_id=user.id,
+            amount=payment.amount,
+            currency_code=payment.currency_code,
+            reason="Subscription refund entitlement regression test.",
+            status=refund_status,
+            initiated_by_user_id=user.id,
+            **resolved_details,
+        )
+    )
+    db_session.flush()
+
+    assert _has_active_worker_subscription(db_session, user.id) is expected_active

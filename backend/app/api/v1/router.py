@@ -1,5 +1,6 @@
 from fastapi import APIRouter
 
+from app.api.v1 import admin_worker_subscription_refunds
 from app.api.v1.admin_job_advertisements import (
     router as admin_job_advertisements_router,
 )
@@ -116,4 +117,10 @@ router.include_router(
     payment_callbacks_router,
     prefix="/payments/mpesa",
     tags=["Payment Callbacks"],
+)
+
+router.include_router(
+    admin_worker_subscription_refunds.router,
+    prefix="/admin/worker-subscription-refunds",
+    tags=["Admin - Worker Subscription Refunds"],
 )

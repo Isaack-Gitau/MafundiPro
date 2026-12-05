@@ -25,6 +25,7 @@ from app.models.payment_callback_ingress import PaymentCallbackIngress
 from app.models.payment_receipt import PaymentReceipt
 from app.models.taxonomy import Category, Skill
 from app.models.worker import WorkerProfession, WorkerProfile, WorkerSkill
+from app.models.worker_subscription_refund import WorkerSubscriptionRefund
 
 __all__ = [
     "Category",
@@ -75,4 +76,5 @@ __all__ += [
     "WorkerSubscriptionPeriod",
     "WorkerSubscriptionSettingChange",
     "WorkerSubscriptionSettings",
+    "WorkerSubscriptionRefund",
 ]

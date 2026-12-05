@@ -355,6 +355,12 @@ class WorkerSubscriptionPeriod(Base):
             "payment_id",
             name="uq_worker_subscription_periods_payment_id",
         ),
+        UniqueConstraint(
+            "id",
+            "user_id",
+            "payment_id",
+            name="uq_worker_subscription_periods_id_user_payment",
+        ),
         ForeignKeyConstraint(
             ["subscription_id", "user_id"],
             ["worker_subscriptions.id", "worker_subscriptions.user_id"],
